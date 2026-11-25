@@ -6,7 +6,7 @@ add_definitions(-DCODEC_NAME_WITH_HEX_SIZE_PREFIX=${Foundation_CODEC_NAME_WITH_H
 # this is the one we will install
 add_library(AfterEffectsPlugin MODULE)
 
-if (MSVC)
+if (WIN32)
     set(${PROJECT_NAME}_OUTPUT_NAME "${Foundation_CODEC_NAME}Plugin")
 elseif (APPLE)
 # macOS plugins have a common extension, so identify the host in the name
@@ -88,12 +88,27 @@ set_target_properties(AfterEffectsPlugin
             OUTPUT_NAME "${${PROJECT_NAME}_OUTPUT_NAME}"
 )
 
-if (MSVC)
+if (WIN32)
     set_target_properties(AfterEffectsPlugin
         PROPERTIES
             SUFFIX ".aex"
+            PREFIX ""
     )
-endif(MSVC)
+endif(WIN32)
+if (MINGW)
+    # resource strings for windres (win/resource.h): it can't join "a" "b" like Microsoft's rc, and
+    # defines with spaces don't survive its command line, so they come from a generated header
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/rc_strings.h
+"#define FOUNDATION_RC_CAPTION \"${Foundation_CODEC_NAME} Options\"
+#define FOUNDATION_RC_DESCRIPTION \"AfterEffects output module to export ${Foundation_CODEC_NAME}\\0\"
+#define FOUNDATION_RC_INTERNAL_NAME \"${Foundation_CODEC_NAME}AfterEffectsPlugin\\0\"
+#define FOUNDATION_RC_ORIGINAL_FILENAME \"${Foundation_CODEC_NAME}AEXPlugin.aex\\0\"
+#define FOUNDATION_RC_PRODUCT_NAME \"${Foundation_CODEC_NAME}\\0\"
+#undef CODEC_NAME_WITH_HEX_SIZE_PREFIX
+#define CODEC_NAME_WITH_HEX_SIZE_PREFIX ${Foundation_CODEC_NAME_WITH_HEX_SIZE_PREFIX}
+")
+    target_include_directories(AfterEffectsPlugin PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+endif()
 
 if (APPLE)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/mac/SettingsViewController.xib.in ${CMAKE_BINARY_DIR}/SettingsViewController.xib)

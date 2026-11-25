@@ -25,6 +25,14 @@
 #define AEX_INTERNAL_NAME "AfterEffectsPlugin\0"
 #define AEX_ORIGINAL_FILENAME "AEXPlugin.aex\0"
 #define AEX_PRODUCT_NAME "AEXPlugin\0"
+#elif defined(__GNUC__)
+// MinGW windres doesn't join string literals: CMake writes the finished strings (FOUNDATION_RC_*)
+#include "rc_strings.h"
+#define OPTIONS_CAPTION_NAME FOUNDATION_RC_CAPTION
+#define AEX_FILE_DESCRIPTION FOUNDATION_RC_DESCRIPTION
+#define AEX_INTERNAL_NAME FOUNDATION_RC_INTERNAL_NAME
+#define AEX_ORIGINAL_FILENAME FOUNDATION_RC_ORIGINAL_FILENAME
+#define AEX_PRODUCT_NAME FOUNDATION_RC_PRODUCT_NAME
 #else
 #define OPTIONS_CAPTION_NAME FOUNDATION_CODEC_NAME##" Options"
 #define AEX_FILE_DESCRIPTION "AfterEffects output module to export "##FOUNDATION_CODEC_NAME##"\0"

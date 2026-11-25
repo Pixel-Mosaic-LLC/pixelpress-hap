@@ -3,6 +3,13 @@
 # or Visual Studio needed. Output is a single static pphap.exe (no VC++ runtime DLLs).
 #
 #   bash scripts/build-win-cross.sh [OUTDIR]            (default OUTDIR: dist/win-cross)
+#   bash scripts/build-win-cross.sh --installer [OUTDIR]
+#       1.3.1: also the Adobe plugins (PPHAPPlugin.aex / .prm) and the NSIS installer
+#       PixelPressHAP-<version>-Windows-x64.exe, the same layout as scripts/build-win.ps1 makes.
+#       Needs the Adobe SDKs unpacked (python3 scripts/get_adobe_sdk.py <the zips in adobe-sdk/>),
+#       makensis (Debian/Ubuntu: nsis; Mac: brew install makensis) and the LGPL ffmpeg.exe /
+#       ffprobe.exe / build-info.txt in dist/ffmpeg-win (or PP_FFMPEG_WIN_DIR). Static MinGW build:
+#       no VC++ runtime DLLs. Test it in After Effects / Premiere before shipping.
 #
 # How: MinGW-w64 compiles the C++; Intel's Windows ispc.exe runs under Wine to compile the bc7e
 # (Hap R) encoder to Windows objects (the Linux/Mac ISPC can't emit them); FFmpeg 4.4 (QuickTime
@@ -12,12 +19,14 @@
 # Needs: x86_64-w64-mingw32-gcc-posix/g++-posix (Debian/Ubuntu: mingw-w64; Mac: brew install mingw-w64),
 #        wine (wine64), cmake, make, git, curl, unzip. The Adobe SDK is NOT needed (pphap only).
 set -euo pipefail
+INSTALLER=0
+if [ "${1:-}" = "--installer" ]; then INSTALLER=1; shift; fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$(mkdir -p "${1:-$ROOT/dist/win-cross}" && cd "${1:-$ROOT/dist/win-cross}" && pwd)"
 WORK="${PP_WINX_WORK:-$ROOT/.build-win-cross}"
 ISPCV=1.25.3
 HOST=x86_64-w64-mingw32
-JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 CC=$HOST-gcc-posix; CXX=$HOST-g++-posix
 command -v $CC >/dev/null || { CC=$HOST-gcc; CXX=$HOST-g++; }   # Homebrew's mingw-w64 is posix-threads already
 for t in $CC $CXX cmake make git curl unzip; do command -v "$t" >/dev/null || { echo "missing $t"; exit 1; }; done
@@ -63,8 +72,19 @@ set(CMAKE_CXX_COMPILER $CXX)
 set(CMAKE_ASM_COMPILER $CC)
 TC
 cmake -S "$ROOT" -B "$WORK/build" -DCMAKE_TOOLCHAIN_FILE="$WORK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
-      -DISPC_EXECUTABLE="$WORK/ispc" -DPP_FFMPEG_DIR="$FF" >/dev/null
+      -DISPC_EXECUTABLE="$WORK/ispc" -DPP_FFMPEG_DIR="$FF" \
+      -DPP_FFMPEG_WIN_DIR="${PP_FFMPEG_WIN_DIR:-$ROOT/dist/ffmpeg-win}" >/dev/null
 cmake --build "$WORK/build" --target pphap -j"$JOBS"
+if [ "$INSTALLER" = 1 ]; then
+  command -v makensis >/dev/null || { echo "missing makensis (nsis)"; exit 1; }
+  [ -f "$ROOT/external/foundation/external/adobe/premiere/Headers/PrSDKExport.h" ] ||
+    { echo "Adobe SDKs not unpacked: python3 scripts/get_adobe_sdk.py adobe-sdk/*.zip"; exit 1; }
+  cmake --build "$WORK/build" --target PremierePlugin AfterEffectsPlugin -j"$JOBS"
+  (cd "$WORK/build" && cpack -G NSIS -C Release >/dev/null)
+  PKG=$(ls -t "$WORK/build"/PixelPressHAP-*-Windows-x64.exe | head -1)
+  cp "$PKG" "$OUT/"
+  echo "✓ $OUT/$(basename "$PKG")"
+fi
 cp "$WORK/build/tools/cli/pphap.exe" "$OUT/pphap.exe"
 $HOST-strip "$OUT/pphap.exe"
 echo "✓ $OUT/pphap.exe"

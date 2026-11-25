@@ -1,4 +1,7 @@
 #include <new>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
@@ -50,13 +53,15 @@ struct OutputOptions
     OutputOptions()
         : subType{ CodecRegistry::codec()->details().defaultSubType },
           quality(CodecRegistry::codec()->details().quality.defaultQuality),
-          chunkCount(8)
+          chunkCount(8),
+          noise(kUiNoiseDefault)
     {}
     ~OutputOptions() {}
 
     Codec4CC     subType;
     int          quality;
     int          chunkCount;
+    float        noise;          // PixelPress 1.3.1: anti-banding noise, percent 0-5 (0 = off, default 1)
 
     // we're forced to store the entire output module context here, including temporary state
     // appears to be no other per-module supplied spot, and we don't want to use static globals
@@ -77,6 +82,7 @@ void to_json(json& j, const OutputOptions& o) {
     if (codec.details().hasChunkCount) {
         j["chunkCount"] = o.chunkCount;
     }
+    j["noise"] = o.noise;
 }
 
 void from_json(const json& j, OutputOptions& o) {
@@ -92,6 +98,9 @@ void from_json(const json& j, OutputOptions& o) {
     if (codec.details().hasChunkCount) {
         j.at("chunkCount").get_to(o.chunkCount);
     }
+    o.noise = kUiNoiseDefault;   // settings saved before 1.3.1 have no noise: the default
+    if (j.contains("noise") && j.at("noise").is_number())
+        o.noise = std::round(std::clamp(j.at("noise").get<float>(), 0.f, kUiNoiseMax));
 }
 
 
@@ -303,7 +312,7 @@ AEIO_UserOptionsDialog(
         if (NULL==hwndOwner)
             suites.UtilitySuite6()->AEGP_GetMainHWND((void *)&hwndOwner);
 
-        if (ui_OutDialog(optionsUP->subType, optionsUP->quality, optionsUP->chunkCount, (void *)&hwndOwner))
+        if (ui_OutDialog(optionsUP->subType, optionsUP->quality, optionsUP->chunkCount, optionsUP->noise, (void *)&hwndOwner))
             *user_interacted0 = TRUE;
         else
             *user_interacted0 = FALSE;
@@ -357,6 +366,10 @@ AEIO_GetOutputInfo(
     if (codec.details().hasChunkCount)
     {
         description += std::string("\rChunk count: ") + ((optionsUP->chunkCount == 0) ? std::string("Auto (8)") : std::to_string(optionsUP->chunkCount));
+    }
+    if (optionsUP->noise > 0.f) {
+        char nb[48]; snprintf(nb, sizeof nb, "\rAnti-banding noise: %g%%", (double)optionsUP->noise);
+        description += nb;
     }
 
     suites.ANSICallbacksSuite1()->strcpy(verbiageP->sub_type,
@@ -612,7 +625,8 @@ AEIO_StartAdding(
                 reserveMetadataSpace,
                 movieFile,
                 audio,
-                false // writeMoovTagEarly
+                false, // writeMoovTagEarly
+                optionsUP->noise
             );
         }
         catch (...)

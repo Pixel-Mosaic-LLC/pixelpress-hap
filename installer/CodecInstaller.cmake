@@ -3,10 +3,10 @@ cmake_minimum_required(VERSION 3.12.0 FATAL_ERROR)
 set(CPACK_PACKAGE_NAME "PixelPressHAP")
 set(CPACK_PACKAGE_VENDOR "Pixel Mosaic")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "PixelPress HAP - Hap / Hap Alpha / Hap Q / Hap R export plugin for Adobe After Effects, Premiere Pro and Media Encoder")
-set(CPACK_PACKAGE_VERSION "1.2.3")
+set(CPACK_PACKAGE_VERSION "1.3.1")
 set(CPACK_PACKAGE_VERSION_MAJOR "1")
-set(CPACK_PACKAGE_VERSION_MINOR "1")
-set(CPACK_PACKAGE_VERSION_PATCH "9")
+set(CPACK_PACKAGE_VERSION_MINOR "3")
+set(CPACK_PACKAGE_VERSION_PATCH "1")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "PixelPressHAP")
 # Installer file names always carry the version, e.g. PixelPressHAP-1.1.8-macOS-AppleSilicon.pkg /
 # PixelPressHAP-1.1.8-Windows-x64.exe, so it's obvious which one is being installed.
@@ -62,12 +62,18 @@ if (WIN32)
     # have it (it usually arrives with Adobe apps), so its DLLs go next to pphap.exe (Microsoft's
     # "app-local" deployment) - pphap then runs on a clean machine with nothing else installed.
     # The Universal CRT is part of Windows 10/11, so it isn't copied.
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT tools)
-    set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
-    include(InstallRequiredSystemLibraries)
-    if (NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
-        message(WARNING "Visual C++ runtime DLLs not found: pphap.exe will need the VC++ redistributable")
+    if (MINGW)
+        # 1.3.1 MinGW cross-build (scripts/build-win-cross.sh --installer): everything is linked
+        # statically, nothing to copy; strip the debug info out of the plugins and pphap.exe
+        set(CPACK_STRIP_FILES ON)
+    else ()
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT tools)
+        set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+        include(InstallRequiredSystemLibraries)
+        if (NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+            message(WARNING "Visual C++ runtime DLLs not found: pphap.exe will need the VC++ redistributable")
+        endif ()
     endif ()
     set(Foundation_CUSTOM_INSTALLER_COMPONENTS tools)
     set(CPACK_NSIS_tools_INSTALL_DIRECTORY "$PROGRAMFILES64\\\\PixelPress")

@@ -41,13 +41,21 @@ target_link_libraries(PremierePlugin
         $<$<PLATFORM_ID:Darwin>:${Foundation}>
 )
 
-if (MSVC)
+if (MINGW)
+    # the SDK's PrSDKEntry.h picks visibility("default") for any GCC, so MinGW would export every
+    # symbol; mark only the entry points like MSVC does
+    target_compile_definitions(PremierePlugin PRIVATE "DllExport=__declspec(dllexport)")
+endif ()
+if (WIN32)
     set_target_properties(PremierePlugin
         PROPERTIES
             OUTPUT_NAME "${Foundation_CODEC_NAME}Plugin"
             SUFFIX ".prm"
+            PREFIX ""
     )
-    install(FILES $<TARGET_PDB_FILE:${PROJECT_NAME}> DESTINATION bin OPTIONAL)
+    if (MSVC)
+        install(FILES $<TARGET_PDB_FILE:${PROJECT_NAME}> DESTINATION bin OPTIONAL)
+    endif ()
 elseif (APPLE)
 # macOS plugins have a common extension, so identify the host in the name
     set_target_properties(PremierePlugin

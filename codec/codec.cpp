@@ -6,6 +6,9 @@
 
 #include "codec.hpp"
 #include "gdeflate_hap.hpp"
+#include "parallel.hpp"
+#include <algorithm>
+#include <cmath>
 #include "util.hpp"
 
 int roundUpToMultipleOf4(int n)
@@ -118,7 +121,8 @@ HapEncoder::HapEncoder(std::unique_ptr<EncoderParametersBase>& params)
       count_(parameters().codec4CC == kHapYCoCgACodecSubType ? 2 : 1),
       chunkCounts_(chooseChunkCounts(parameters().codec4CC, parameters().chunkCounts)),
       textureFormats_(getTextureFormats(parameters().codec4CC)),
-      compressors_{ HapCompressorSnappy, HapCompressorSnappy }
+      compressors_{ HapCompressorSnappy, HapCompressorSnappy },
+      noise_(std::isfinite(parameters().noise) ? std::clamp(parameters().noise, 0.f, 100.f) : 0.f)
 {
     hapgd::registerCodec();
     if (hapgd::enabled())
@@ -148,7 +152,9 @@ std::unique_ptr<EncoderJob> HapEncoder::create()
             textureFormats_,
             compressors_,
             converters,
-            sizes_
+            sizes_,
+            noise_,
+            frameCounter_
         );
 }
 
@@ -203,14 +209,18 @@ HapEncoderJob::HapEncoderJob(
     std::array<unsigned int, 2> textureFormats,
     std::array<unsigned int, 2> compressors,
     std::array<TextureConverter*, 2> converters,
-    std::array<unsigned long, 2> sizes)
+    std::array<unsigned long, 2> sizes,
+    float noise,
+    std::shared_ptr<std::atomic<uint32_t>> frameCounter)
     : frameSize_(frameSize),
       count_(count),
       chunkCounts_(chunkCounts),
       textureFormats_(textureFormats),
       compressors_(compressors),
       converters_(converters),
-      sizes_(sizes)
+      sizes_(sizes),
+      noise_(noise),
+      frameCounter_(std::move(frameCounter))
 {
 }
 
@@ -218,6 +228,17 @@ void HapEncoderJob::doCopyExternalToLocal(
     const uint8_t *data, size_t stride, FrameFormat format)
 {
     rgbaTopLeftOrigin_.resize(frameSize_.width * frameSize_.height * 4);
+    have16_ = false;
+    if (noise_ > 0.f) {
+        frameNumber_ = frameCounter_ ? frameCounter_->fetch_add(1) : 0;   // frames arrive in order here
+        if ((format & ChannelFormatMask) != ChannelFormat_U8) {   // deeper than 8 bits: keep 16 bits until addNoise()
+            rgba16_.resize(size_t(frameSize_.width) * frameSize_.height * 4);
+            FrameDef def16(frameSize_, format);
+            convertHostFrameTo_RGBA_Top_Left_U16(data, stride, def16, rgba16_.data(), size_t(frameSize_.width) * 8);
+            have16_ = true;
+            return;
+        }
+    }
 
     // 1.2.1: 8-bit ARGB top-left (pphap's frames) by whole 32-bit pixels: the same bytes as the
     // general converter below, which works channel by channel in double precision (~10% of the
@@ -242,8 +263,56 @@ void HapEncoderJob::doCopyExternalToLocal(
     convertHostFrameTo_RGBA_Top_Left_U8(data, stride, frameDef, (uint8_t*)& rgbaTopLeftOrigin_[0], frameSize_.width * 4);
 }
 
+// 1.3.0: +-noise_% uniform noise on R, G and B (alpha untouched), new every frame. Like After
+// Effects' Noise effect with colour noise on and clipping on. Deterministic: the same frame of the
+// same export always gets the same grain.
+static inline uint32_t noiseHash(uint32_t x)
+{
+    x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+    return x;
+}
+
+void HapEncoderJob::addNoise()
+{
+    // 1.3.1: matched to After Effects' Noise effect (colour noise on, clipping on), measured from AE
+    // 16-bit renders of 1-5% over pure green and 2% over grey (16-bit and 8-bit output): each of R, G,
+    // B gets its own uniform random value spanning noise% of full range peak to peak (+-noise/2 %),
+    // new for every pixel and frame, no grain size, added to the picture and rounded once at the end
+    // (an 8-bit render of 2% over grey: 80% of values move, by up to 3 steps). Deeper frames (16 /
+    // 32 bit) keep their fraction until that one rounding, which also dithers the step to 8 bits.
+    const int w = frameSize_.width, h = frameSize_.height;
+    const float amp = noise_ / 100.f * 255.f * 0.5f;           // half the peak-to-peak span, 8-bit steps
+    const float scale = amp * (2.f / 16777216.f);             // 24 random bits -> [-amp, amp)
+    const uint32_t seed = noiseHash(frameNumber_ * 0x9E3779B9U + 0x632BE5ABU);
+    const int bands = std::max(1, std::min(h, 64));
+    parallelFor(bands, [&](int b) {
+        const int y0 = int(int64_t(h) * b / bands), y1 = int(int64_t(h) * (b + 1) / bands);
+        for (int y = y0; y < y1; ++y) {
+            uint8_t* d = &rgbaTopLeftOrigin_[size_t(y) * w * 4];
+            const uint16_t* s16 = have16_ ? &rgba16_[size_t(y) * w * 4] : nullptr;
+            uint32_t rowKey = noiseHash(seed ^ (uint32_t(y) * 0x85EBCA6BU));
+            for (int x = 0; x < w; ++x) {
+                const uint32_t k = noiseHash(rowKey + uint32_t(x) * 0xC2B2AE35U);
+                // three channels from one 32-bit hash plus a second one (24 bits each)
+                const uint32_t k2 = noiseHash(k ^ 0x27D4EB2FU);
+                const uint32_t r[3] = { k & 0xFFFFFF, (k >> 8 ^ k2) & 0xFFFFFF, k2 >> 8 };
+                for (int c = 0; c < 3; ++c) {
+                    const float n = (float(r[c]) - 8388608.f) * scale;
+                    const float base = s16 ? float(s16[x * 4 + c]) * (255.f / 65535.f) : float(d[x * 4 + c]);
+                    const float v = base + n + 0.5f;                                   // round once
+                    d[x * 4 + c] = (uint8_t)std::clamp(v, 0.f, 255.f);
+                }
+                if (s16) d[x * 4 + 3] = (uint8_t)std::clamp(float(s16[x * 4 + 3]) * (255.f / 65535.f) + 0.5f, 0.f, 255.f);
+            }
+        }
+    });
+}
+
 void HapEncoderJob::doEncode(EncodeOutput& out)
 {
+    if (noise_ > 0.f)
+        addNoise();
+
     // convert input texture from rgba to <subcodec defined> dxt [+ dxt]
     for (unsigned int i = 0; i < count_; ++i)
     {
