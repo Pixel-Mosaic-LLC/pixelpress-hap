@@ -271,6 +271,7 @@ struct Options {
     std::string gpu;                      // 1.2.0: auto | on | off (Hap R, Fast); "" = PPHAP_GPU or auto
     std::string compressor = "snappy";  // 1.2.2: snappy (standard Hap) | gdeflate (PixelPress players only)
     int gdLevel = 6;
+    double noise = 0;                     // 1.3.0: anti-banding noise, percent of full range (0 = off)
     bool psnr = false;                    // decode the textures again and report accuracy
 };
 
@@ -321,6 +322,9 @@ void usage()
 "                       everywhere. gdeflate: ~15%% smaller files that the GPU can unpack, but NOT\n"
 "                       standard Hap - only PixelPress players (and pphap) can read them\n"
 "  -gdeflate_level N    1-12 (default 6); above 8 is 4-8x slower to encode for ~1%% smaller\n"
+"  -noise PCT           add film-grain style noise against banding on gradients, in percent of\n"
+"                       full range (like After Effects' Noise effect): 1-2 is typical, above ~5\n"
+"                       the grain itself shows. Decimals OK (e.g. 1.5). Default 0 = off\n"
 "  -legacy              exactly pphap 1.0 output: -engine legacy -colorconv legacy\n"
 "  -an                  no audio. Otherwise, like ffmpeg, the source's first audio track is\n"
 "                       included (uncompressed PCM, cut to the same range as the video)\n"
@@ -471,6 +475,12 @@ Options parse(int argc, char** argv)
         else if (a == "-gpu") o.gpu = need(i);
         else if (a == "-compressor") o.compressor = need(i);
         else if (a == "-gdeflate_level") o.gdLevel = atoi(need(i).c_str());
+        else if (a == "-noise") {
+            std::string v = need(i);
+            if (!v.empty() && v.back() == '%') v.pop_back();
+            char* end = nullptr; o.noise = strtod(v.c_str(), &end);
+            if (v.empty() || *end || !(o.noise >= 0 && o.noise <= 100)) die("-noise needs a percentage from 0 to 100, e.g. -noise 1.5");
+        }
         else if (a == "-colorconv") o.colorConv = need(i);
         else if (a == "-colorspace" || a == "-color_matrix") o.colorspace = need(i);
         else if (a == "-color_range") o.colorRange = need(i);
@@ -1343,6 +1353,7 @@ int main(int argc, char** argv)
     unsigned chunks = (unsigned)o.chunks;
     auto params = std::make_unique<EncoderParametersBase>(FrameSize{ w, h }, alpha ? withAlpha : withoutAlpha,
                                                           variant->cc, HapChunkCounts{ chunks, chunks }, quality);
+    params->noise = float(o.noise);
     UniqueEncoder encoder = codec->createEncoder(std::move(params));
 
     VideoDef video{ w, h, variant->cc, encoderName, encoder->encodedBitDepth(), rate,
@@ -1389,6 +1400,8 @@ int main(int argc, char** argv)
         // 1.2.0: say whether the GPU Hap R encoder can be used (it is tried for Hap R at -quality fast)
         if (std::string(variant->name) == "hap_r" && quality == 0 && gpubc7::mode() != gpubc7::Mode::Off)
             fprintf(stderr, "pphap: GPU: %s%s\n", gpubc7::available() ? "" : "not used - ", gpubc7::description().c_str());
+        if (o.noise > 0)
+            fprintf(stderr, "pphap: noise: %.2f%% (anti-banding grain, new every frame)\n", o.noise);
         if (hapgd::enabled())
             fprintf(stderr, "pphap: compression: GDeflate level %d - NOT standard Hap: plays only in PixelPress players\n", hapgd::level());
         if (audio) fprintf(stderr, "pphap: audio: %d Hz, %d channel%s, pcm_s%dle\n", audio->sampleRate, audio->channels,

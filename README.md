@@ -14,6 +14,7 @@ Built on the BSD-licensed [disguise HAP encoder for Adobe CC](https://github.com
 | **Apple Silicon** | arm64 build, `CodeMacARM64` PiPL entry for After Effects, no x86 SIMD flags, no Boost (macOS 11 std::filesystem), FFmpeg 4.4 |
 | **Coexists with the disguise plugin** | own plugin names/IDs (`PPHAP…`, `com.pixelmosaic.PixelPressHAP`); its installers no longer delete the disguise plugin |
 | **Quality setting** | Fast / Normal / High (slow) for every format |
+| **Anti-banding noise** (1.3) | optional grain added while encoding, matched to After Effects' Noise effect: 0-5% dropdown (off by default) in After Effects, Premiere Pro and Media Encoder; `pphap -noise PCT` on the command line |
 | **Build tooling** | one-command Mac & Windows builds (local, or GitHub Actions) |
 
 ## What's new in 1.1 — colour accuracy
@@ -136,7 +137,7 @@ long as the video, so trims stay in sync.
 In / out points (1.1.5): `-ss TIME`, `-to TIME`, `-t DURATION` (seconds or `[HH:]MM:SS[.ms]`); the
 first frame is the first one at or after `-ss`, the last the last one before `-to`, and `total_frames` /
 `percent` count only that range.
-Other options: `-quality fast|normal|high`, `-gpu off|auto|on` (experimental, below), `-chunks N`, `-alpha 0|1`, `-threads N`, `-frames:v N`,
+Other options: `-noise PCT` (anti-banding grain, 1.3+; off by default), `-quality fast|normal|high`, `-gpu off|auto|on` (experimental, below), `-chunks N`, `-alpha 0|1`, `-threads N`, `-frames:v N`,
 `-y`/`-n`, `-nostats`, `-loglevel quiet`, `-h`. Colour (1.1): `-colorspace`, `-color_range`,
 `-colorconv accurate|legacy`, `-engine accurate|legacy`, `-legacy`, `-psnr`.
 

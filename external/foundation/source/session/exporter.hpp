@@ -194,5 +194,6 @@ std::unique_ptr<Exporter> createExporter(
     int32_t maxFrames, int32_t reserveMetadataSpace,
     const MovieFile& file,
     std::optional<AudioDef> audio,
-    bool writeMoovTagEarly
+    bool writeMoovTagEarly,
+    float noise = 0.f   // PixelPress 1.3.0: anti-banding noise, percent (0 = off)
 );

@@ -1,5 +1,62 @@
 # PixelPress HAP changelog
 
+## 1.3.4 — 2026-12-03
+- **Every chunk is stored as Snappy.** When Snappy can't shrink part of a frame (heavy grain,
+  noise), Hap allows storing it uncompressed, and 1.3.3 and earlier did; some players (Smart
+  Preso's current decoder) read only Snappy chunks. Such chunks now stay Snappy: a few hundred
+  bytes more per 4K frame at most, and every Hap player reads them. Frames that compress are
+  unchanged (byte-identical). Applies to the plugin and pphap (external/hap/hap.c).
+- **Hap and Hap Alpha encode faster on Windows/x64**: the BC1 colour block search scores all 16
+  pixels at once with SSE2 (rgbcx). Same textures as 1.3.3 (checked on 2.6 million blocks at every
+  rgbcx level and on whole 4K frames): Normal ~1.2-1.8x, High ~2x faster on detailed footage.
+
+## 1.3.3 — 2026-12-03
+- **Hap Q encodes faster** (and Hap Alpha / Alpha-Only on detailed alpha): the luma (Y) block
+  search scores all 16 pixels at once on the SIMD units (SSE2 / NEON) instead of one by one.
+  Output is byte-identical to 1.3.2 (checked on 3.6 million blocks, x64 and ARM, and on whole
+  4K frames at every quality). 4K Hap Q with heavy grain: ~30% faster; it was the slowest flavour.
+
+## 1.3.2 — 2026-12-03
+- **Anti-banding noise is off (0%) by default** in Premiere / Media Encoder and the After Effects
+  output module, so encodes are the same as 1.2.3 unless you turn it on (noise makes files close
+  to the uncompressed texture size). Presets and settings that already store a noise amount keep
+  it; older ones without one now open at 0%.
+- Faster frame hand-off in After Effects / Premiere / Media Encoder: the copy of each rendered
+  frame (done while the host waits) is spread over all CPU cores, and Premiere's 8-bit frames and
+  16-bit frames from either host use exact integer fast paths (4K, 2 cores: Premiere 8-bit
+  37 -> 7 ms, 16-bit 250 -> 17 ms). The output is byte-identical to 1.3.1.
+- license.txt: notices for the MinGW-w64 runtime (winpthreads, mingw-w64-crt) linked into the
+  Windows build.
+
+## 1.3.1 — 2026-11-18
+- **Anti-banding noise now matches After Effects' Noise effect** (colour noise, clipping on),
+  measured from AE renders (1-5% over pure green, 2% over grey, 16-bit and 8-bit output): each of
+  R, G, B gets its own uniform random value spanning the amount peak to peak (1% = +-0.5% of full
+  range, i.e. +-1.3 steps), new every pixel and frame, no grain size, rounded once at the end.
+  1.3.0's grain was twice as strong.
+- The noise setting is a dropdown, 0% (off) to 5%, **default 1%**, in Premiere / Media Encoder
+  ("Anti-banding noise" under Advanced video) and the After Effects output module (Windows and
+  Mac). After Effects output-module settings saved by older versions open with the default (1%).
+  pphap's `-noise` stays a free number and defaults to 0 (off) on the command line.
+
+## 1.3.0 — 2026-11-12
+- **Anti-banding noise at encode time.** Adds fine grain (like After Effects' Noise effect, colour
+  noise, clipped) so gradient ramps don't band, without a separate noise pass and re-export.
+  - pphap: `-noise PCT` (e.g. `-noise 1.5`; `1.5%` also accepted). 0 = off (default).
+  - Premiere Pro / Media Encoder: "Anti-banding noise (%)" number field under Advanced video
+    (0-20). Presets saved by older versions get it, set to 0.
+  - After Effects output module: "Noise" field in the format options (0-20), Windows and Mac.
+  - The amount is ± that percent of full range on R, G and B, new grain every frame (the same frame
+    of the same export always gets the same grain); alpha is never touched. 1-2 is typical; above
+    about 5 the grain itself shows.
+  - With noise on, Premiere/AME render 16-bit frames and 16/32-bit After Effects comps are kept
+    at full depth until the grain is added, so it also dithers the step down to 8 bits (a float
+    test ramp with quarter-step detail: 0.88 -> 0.26 steps average error). pphap's input is 8-bit,
+    so there it masks bands rather than recovering in-between shades.
+  - Noise can't be compressed: expect files close to the uncompressed texture size (4K Hap about
+    4 MB a frame, Hap Q / Hap R about 8 MB), as with noise added in After Effects.
+- With noise at 0 (the default) nothing changes: the encode path is the same as 1.2.3.
+
 ## 1.2.3 — 2026-10-30
 - `pphap -h` crashed (1.2.2 only): the new help text's "%" signs were read as format codes.
   Nothing else changed; encoding and decoding are as in 1.2.2.

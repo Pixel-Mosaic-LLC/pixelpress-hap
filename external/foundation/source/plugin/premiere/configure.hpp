@@ -11,6 +11,8 @@
 #define STR_WIDTH						L"Width"
 #define STR_HEIGHT						L"Height"
 #define STR_CHUNKING                    L"Chunk count"
+#define STR_NOISE                       L"Anti-banding noise"
+#define STR_NOISE_TOOLTIP               L"Fine grain against banding on gradients, the same as After Effects' Noise effect (colour noise) at this amount. Off (0%) by default; 1% is usually enough where gradients band."
 #define STR_QUALITY						L"Quality"
 #define STR_FRAME_RATE					L"Frame Rate (fps)"
 #define STR_FRAME_RATE_10				L"10"
