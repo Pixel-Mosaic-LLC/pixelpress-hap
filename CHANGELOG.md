@@ -1,5 +1,11 @@
 # PixelPress HAP changelog
 
+## 1.3.3 — 2026-12-03
+- **Hap Q encodes faster** (and Hap Alpha / Alpha-Only on detailed alpha): the luma (Y) block
+  search scores all 16 pixels at once on the SIMD units (SSE2 / NEON) instead of one by one.
+  Output is byte-identical to 1.3.2 (checked on 3.6 million blocks, x64 and ARM, and on whole
+  4K frames at every quality). 4K Hap Q with heavy grain: ~30% faster; it was the slowest flavour.
+
 ## 1.3.2 — 2026-12-03
 - **Anti-banding noise is off (0%) by default** in Premiere / Media Encoder and the After Effects
   output module, so encodes are the same as 1.2.3 unless you turn it on (noise makes files close
