@@ -1,4 +1,4 @@
-PIXELPRESS HAP 1.3.3 - LICENCES AND SOURCE CODE
+PIXELPRESS HAP 1.3.4 - LICENCES AND SOURCE CODE
 ================================================================================
 
 PixelPress HAP is free software, released at no charge. It is built on several
@@ -955,7 +955,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 --------------------------------------------------------------------------------
 RGBCX (Hap / Hap Alpha / Hap Q BC1-BC4 encoder, external/rgbcx; used under its MIT option;
-modified: SIMD BC4 endpoint search in 1.3.3, same output):
+modified: SIMD BC4 endpoint search (1.3.3) and BC1 selector search (1.3.4), same output):
 
 Copyright(c) 2020 Richard Geldreich, Jr.
 Permission is hereby granted, free of charge, to any person obtaining a copy of

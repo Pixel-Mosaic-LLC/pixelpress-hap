@@ -1,5 +1,15 @@
 # PixelPress HAP changelog
 
+## 1.3.4 — 2026-12-03
+- **Every chunk is stored as Snappy.** When Snappy can't shrink part of a frame (heavy grain,
+  noise), Hap allows storing it uncompressed, and 1.3.3 and earlier did; some players (Smart
+  Preso's current decoder) read only Snappy chunks. Such chunks now stay Snappy: a few hundred
+  bytes more per 4K frame at most, and every Hap player reads them. Frames that compress are
+  unchanged (byte-identical). Applies to the plugin and pphap (external/hap/hap.c).
+- **Hap and Hap Alpha encode faster on Windows/x64**: the BC1 colour block search scores all 16
+  pixels at once with SSE2 (rgbcx). Same textures as 1.3.3 (checked on 2.6 million blocks at every
+  rgbcx level and on whole 4K frames): Normal ~1.2-1.8x, High ~2x faster on detailed footage.
+
 ## 1.3.3 — 2026-12-03
 - **Hap Q encodes faster** (and Hap Alpha / Alpha-Only on detailed alpha): the luma (Y) block
   search scores all 16 pixels at once on the SIMD units (SSE2 / NEON) instead of one by one.
