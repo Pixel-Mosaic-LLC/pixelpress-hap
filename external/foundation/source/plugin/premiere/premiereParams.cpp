@@ -9,12 +9,12 @@
 const int k_chunkingMin = 1;
 const int k_chunkingMax = 64;
 
-// PixelPress 1.3.1: anti-banding noise, a dropdown 0-5 % in the codec group, default 1 %. Presets
+// PixelPress 1.3.1: anti-banding noise, a dropdown 0-5 % in the codec group, default 0 % (off) since 1.3.2. Presets
 // made before 1.3.1 don't have it: postProcessParams adds it (at the default), and export reads a
 // missing one as the default.
 const char* const k_noiseParamName = "PPHAPNoisePct";
 const int k_noiseMax = 5;
-const int k_noiseDefault = 1;
+const int k_noiseDefault = 0;   // 1.3.2: off by default (was 1)
 
 static void addNoiseParam(PrSDKExportParamSuite* suite, csSDK_uint32 exID, csSDK_int32 group, const char* parent)
 {

@@ -61,7 +61,7 @@ struct OutputOptions
     Codec4CC     subType;
     int          quality;
     int          chunkCount;
-    float        noise;          // PixelPress 1.3.1: anti-banding noise, percent 0-5 (0 = off, default 1)
+    float        noise;          // PixelPress 1.3.1: anti-banding noise, percent 0-5 (0 = off, the default since 1.3.2)
 
     // we're forced to store the entire output module context here, including temporary state
     // appears to be no other per-module supplied spot, and we don't want to use static globals

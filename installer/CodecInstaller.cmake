@@ -3,10 +3,10 @@ cmake_minimum_required(VERSION 3.12.0 FATAL_ERROR)
 set(CPACK_PACKAGE_NAME "PixelPressHAP")
 set(CPACK_PACKAGE_VENDOR "Pixel Mosaic")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "PixelPress HAP - Hap / Hap Alpha / Hap Q / Hap R export plugin for Adobe After Effects, Premiere Pro and Media Encoder")
-set(CPACK_PACKAGE_VERSION "1.3.1")
+set(CPACK_PACKAGE_VERSION "1.3.2")
 set(CPACK_PACKAGE_VERSION_MAJOR "1")
 set(CPACK_PACKAGE_VERSION_MINOR "3")
-set(CPACK_PACKAGE_VERSION_PATCH "1")
+set(CPACK_PACKAGE_VERSION_PATCH "2")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "PixelPressHAP")
 # Installer file names always carry the version, e.g. PixelPressHAP-1.1.8-macOS-AppleSilicon.pkg /
 # PixelPressHAP-1.1.8-Windows-x64.exe, so it's obvious which one is being installed.

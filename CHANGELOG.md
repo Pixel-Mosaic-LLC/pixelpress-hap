@@ -1,5 +1,17 @@
 # PixelPress HAP changelog
 
+## 1.3.2 — 2026-12-03
+- **Anti-banding noise is off (0%) by default** in Premiere / Media Encoder and the After Effects
+  output module, so encodes are the same as 1.2.3 unless you turn it on (noise makes files close
+  to the uncompressed texture size). Presets and settings that already store a noise amount keep
+  it; older ones without one now open at 0%.
+- Faster frame hand-off in After Effects / Premiere / Media Encoder: the copy of each rendered
+  frame (done while the host waits) is spread over all CPU cores, and Premiere's 8-bit frames and
+  16-bit frames from either host use exact integer fast paths (4K, 2 cores: Premiere 8-bit
+  37 -> 7 ms, 16-bit 250 -> 17 ms). The output is byte-identical to 1.3.1.
+- license.txt: notices for the MinGW-w64 runtime (winpthreads, mingw-w64-crt) linked into the
+  Windows build.
+
 ## 1.3.1 — 2026-11-18
 - **Anti-banding noise now matches After Effects' Noise effect** (colour noise, clipping on),
   measured from AE renders (1-5% over pure green, 2% over grey, 16-bit and 8-bit output): each of

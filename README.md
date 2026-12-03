@@ -14,7 +14,7 @@ Built on the BSD-licensed [disguise HAP encoder for Adobe CC](https://github.com
 | **Apple Silicon** | arm64 build, `CodeMacARM64` PiPL entry for After Effects, no x86 SIMD flags, no Boost (macOS 11 std::filesystem), FFmpeg 4.4 |
 | **Coexists with the disguise plugin** | own plugin names/IDs (`PPHAP…`, `com.pixelmosaic.PixelPressHAP`); its installers no longer delete the disguise plugin |
 | **Quality setting** | Fast / Normal / High (slow) for every format |
-| **Anti-banding noise** (1.3) | optional grain added while encoding, matched to After Effects' Noise effect: 0-5% dropdown (default 1%) in After Effects, Premiere Pro and Media Encoder; `pphap -noise PCT` on the command line |
+| **Anti-banding noise** (1.3) | optional grain added while encoding, matched to After Effects' Noise effect: 0-5% dropdown (off by default) in After Effects, Premiere Pro and Media Encoder; `pphap -noise PCT` on the command line |
 | **Build tooling** | one-command Mac & Windows builds (local, or GitHub Actions) |
 
 ## What's new in 1.1 — colour accuracy

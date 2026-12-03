@@ -224,43 +224,122 @@ HapEncoderJob::HapEncoderJob(
 {
 }
 
+// 1.3.2: frames are copied on the host's render thread (Premiere / After Effects / pphap wait for
+// it before rendering the next frame), so the copy is split into bands of rows over the thread
+// pool. Each band runs the same per-pixel conversion as before, so the result is byte-identical.
+static int copyBands(int height)
+{
+    return std::max(1, std::min(height / 16, 4 * parallelConcurrency()));
+}
+
+// rows [y0, y1) of the host frame, in host row order; bottom-left frames land flipped in dest
+template<typename F>
+static void forEachBand(int height, F&& f)
+{
+    const int bands = copyBands(height);
+    parallelFor(bands, [&](int b) {
+        f(int(int64_t(height) * b / bands), int(int64_t(height) * (b + 1) / bands));
+    });
+}
+
+// 1.3.2: 16-bit hosts (After Effects 16 bpc, Premiere's deep frames) send 0-32768 per channel. The
+// general converter scales in double precision; these integer forms give exactly the same values
+// (v * 255 / 32768 + 0.5 and v * 65535 / 32768 + 0.5 are exact in double, then floored), ~4x faster.
+static inline uint8_t u16_32k_to_u8(uint16_t v)
+{
+    const uint32_t x = (uint32_t(v) * 510u + 32768u) >> 16;
+    return uint8_t(x > 255u ? 255u : x);
+}
+static inline uint16_t u16_32k_to_u16(uint16_t v)
+{
+    const uint32_t x = uint32_t((uint64_t(v) * 131070u + 32768u) >> 16);
+    return uint16_t(x > 65535u ? 65535u : x);
+}
+
+// one band of a 16-bit (0-32768) ARGB top-left or BGRA bottom-left frame -> RGBA top-left
+template<typename DST, DST (*CONV)(uint16_t)>
+static void copy16Band(const uint8_t* data, size_t stride, int w, int h, int y0, int y1, bool bgraBL, DST* dest)
+{
+    // source channel for dest R, G, B, A
+    const int c0 = bgraBL ? 2 : 1, c1 = bgraBL ? 1 : 2, c2 = bgraBL ? 0 : 3, c3 = bgraBL ? 3 : 0;
+    for (int y = y0; y < y1; ++y) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(data + size_t(y) * stride);
+        DST* d = dest + size_t(bgraBL ? h - 1 - y : y) * w * 4;
+        for (int x = 0; x < w; ++x, s += 4, d += 4) {
+            d[0] = CONV(s[c0]); d[1] = CONV(s[c1]); d[2] = CONV(s[c2]); d[3] = CONV(s[c3]);
+        }
+    }
+}
+
 void HapEncoderJob::doCopyExternalToLocal(
     const uint8_t *data, size_t stride, FrameFormat format)
 {
-    rgbaTopLeftOrigin_.resize(frameSize_.width * frameSize_.height * 4);
+    const int w = frameSize_.width, h = frameSize_.height;
+    rgbaTopLeftOrigin_.resize(size_t(w) * h * 4);
     have16_ = false;
+    const bool bottomLeft = (format & FrameOriginMask) == FrameOrigin_BottomLeft;
     if (noise_ > 0.f) {
         frameNumber_ = frameCounter_ ? frameCounter_->fetch_add(1) : 0;   // frames arrive in order here
         if ((format & ChannelFormatMask) != ChannelFormat_U8) {   // deeper than 8 bits: keep 16 bits until addNoise()
-            rgba16_.resize(size_t(frameSize_.width) * frameSize_.height * 4);
-            FrameDef def16(frameSize_, format);
-            convertHostFrameTo_RGBA_Top_Left_U16(data, stride, def16, rgba16_.data(), size_t(frameSize_.width) * 8);
+            rgba16_.resize(size_t(w) * h * 4);
+            if (format == FrameFormat(ChannelFormat_U16_32k | ChannelLayout_ARGB | FrameOrigin_TopLeft) ||
+                format == FrameFormat(ChannelFormat_U16_32k | ChannelLayout_BGRA | FrameOrigin_BottomLeft)) {
+                forEachBand(h, [&](int y0, int y1) {
+                    copy16Band<uint16_t, u16_32k_to_u16>(data, stride, w, h, y0, y1, bottomLeft, rgba16_.data());
+                });
+                have16_ = true;
+                return;
+            }
+            forEachBand(h, [&](int y0, int y1) {
+                const int dy = bottomLeft ? h - y1 : y0;
+                convertHostFrameTo_RGBA_Top_Left_U16(data + size_t(y0) * stride, stride,
+                    FrameDef(FrameSize{ w, y1 - y0 }, format),
+                    rgba16_.data() + size_t(dy) * w * 4, size_t(w) * 8);
+            });
             have16_ = true;
             return;
         }
     }
 
-    // 1.2.1: 8-bit ARGB top-left (pphap's frames) by whole 32-bit pixels: the same bytes as the
-    // general converter below, which works channel by channel in double precision (~10% of the
-    // CPU time of a 4K Hap R encode)
-    if (format == FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft)) {
-        const int w = frameSize_.width, h = frameSize_.height;
-        for (int y = 0; y < h; ++y) {
-            const uint32_t* src = reinterpret_cast<const uint32_t*>(data + size_t(y) * stride);
-            uint32_t* dst = reinterpret_cast<uint32_t*>(&rgbaTopLeftOrigin_[size_t(y) * w * 4]);
-            for (int x = 0; x < w; ++x) {   // bytes A R G B -> R G B A: rotate the little-endian word right by 8
-                uint32_t v;
-                memcpy(&v, src + x, 4);
-                v = (v >> 8) | (v << 24);
-                memcpy(dst + x, &v, 4);
+    // 1.2.1: 8-bit ARGB top-left (After Effects, pphap) by whole 32-bit pixels: the same bytes as
+    // the general converter below, which works channel by channel in double precision.
+    // 1.3.2: likewise 8-bit BGRA bottom-left, what Premiere Pro / Media Encoder send.
+    const bool argbTL = format == FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft);
+    const bool bgraBL = format == FrameFormat(ChannelFormat_U8 | ChannelLayout_BGRA | FrameOrigin_BottomLeft);
+    if (argbTL || bgraBL) {
+        forEachBand(h, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(data + size_t(y) * stride);
+                uint32_t* dst = reinterpret_cast<uint32_t*>(&rgbaTopLeftOrigin_[size_t(bgraBL ? h - 1 - y : y) * w * 4]);
+                for (int x = 0; x < w; ++x) {
+                    uint32_t v;
+                    memcpy(&v, src + x, 4);
+                    if (argbTL)   // bytes A R G B -> R G B A: rotate the little-endian word right by 8
+                        v = (v >> 8) | (v << 24);
+                    else          // bytes B G R A -> R G B A: swap bytes 0 and 2
+                        v = (v & 0xFF00FF00U) | ((v >> 16) & 0xFFU) | ((v & 0xFFU) << 16);
+                    memcpy(dst + x, &v, 4);
+                }
             }
-        }
+        });
         return;
     }
 
-    // convert host format to rgba top left origin
-    FrameDef frameDef(frameSize_, format);
-    convertHostFrameTo_RGBA_Top_Left_U8(data, stride, frameDef, (uint8_t*)& rgbaTopLeftOrigin_[0], frameSize_.width * 4);
+    if (format == FrameFormat(ChannelFormat_U16_32k | ChannelLayout_ARGB | FrameOrigin_TopLeft) ||
+        format == FrameFormat(ChannelFormat_U16_32k | ChannelLayout_BGRA | FrameOrigin_BottomLeft)) {
+        forEachBand(h, [&](int y0, int y1) {
+            copy16Band<uint8_t, u16_32k_to_u8>(data, stride, w, h, y0, y1, bottomLeft, rgbaTopLeftOrigin_.data());
+        });
+        return;
+    }
+
+    // anything else (32-bit float): the general converter, band by band
+    forEachBand(h, [&](int y0, int y1) {
+        const int dy = bottomLeft ? h - y1 : y0;
+        convertHostFrameTo_RGBA_Top_Left_U8(data + size_t(y0) * stride, stride,
+            FrameDef(FrameSize{ w, y1 - y0 }, format),
+            &rgbaTopLeftOrigin_[size_t(dy) * w * 4], size_t(w) * 4);
+    });
 }
 
 // 1.3.0: +-noise_% uniform noise on R, G and B (alpha untouched), new every frame. Like After

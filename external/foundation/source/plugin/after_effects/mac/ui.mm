@@ -318,7 +318,7 @@ bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise
             view.addItem(UIValueItem(static_cast<int>(UIItem::Chunks), "Chunks", 1, 64, chunkCount == 0 ? 8 : chunkCount, true, chunkCount == 0));
         }
 
-        {   // 1.3.1: anti-banding noise, 0-5 %, default 1 %
+        {   // 1.3.1: anti-banding noise, 0-5 %, default 0 % (off) since 1.3.2
             std::vector<std::pair<int, std::string>> noiseItems = {
                 { 0, "0% (off)" }, { 1, "1%" }, { 2, "2%" }, { 3, "3%" }, { 4, "4%" }, { 5, "5%" } };
             view.addItem(UIValueItem(static_cast<int>(UIItem::Noise), "Anti-banding noise", noiseItems,
