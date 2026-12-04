@@ -1,121 +1,261 @@
-// PixelPress HAP 1.2.0 - BC7 (Hap R) encoder, GPU compute shader (Vulkan GLSL).
+// PixelPress HAP - BC7 (Hap R) encoder, GPU compute shader (Vulkan GLSL), cooperative version.
 // Written for PixelPress; partition/anchor tables are the BC7 format's own.
 //
-// One invocation encodes one 4x4 block in two stages:
-//  1. choose: every candidate mode / partition / rotation gets a quick fit (principal-axis
-//     endpoints, least-squares refinement, p-bit search, nearest indices)
-//       opaque block (all alpha 255): modes 6, 5 (4 rotations), 1 and 3 (best-estimated of the
-//                                     64 partitions), 0 (best-estimated of its 16 partitions)
-//       block with alpha:             modes 6, 5 and 4 (4 rotations; mode 4 both index selections),
-//                                     7 (best-estimated partitions)
-//  2. finish: the two best candidates are fitted again with more refinement and a +-1 search on
-//     every endpoint code; the better one is packed.
-// Opaque blocks always decode to alpha exactly 255.
-//
-// Build: scripts/make-gpu-shaders.sh (glslangValidator -> SPIR-V -> codec/gpu_bc7_spirv.h).
+// 16 invocations work on one 4x4 block together (2 blocks per 32-wide workgroup):
+//  1. the block goes to shared memory; every lane estimates 4 of the 64 two-subset partitions (and
+//     one of the 16 three-subset partitions): what a best-fit line through each subset leaves, plus
+//     the rounding to the mode's index levels along the block's principal axis
+//  2. lane 0 lists the jobs: one job = one subset (or the colour / scalar half of modes 4 and 5) of
+//     one candidate (mode + partition + rotation). Opaque blocks: mode 6, modes 1 and 3 on the best
+//     `parts` partitions, mode 0 on the best `parts3`, mode 5 in all 4 rotations. Blocks with alpha:
+//     mode 6, mode 5 (4 rotations), mode 4 (4 rotations x 2 index selections), mode 7 (`parts`).
+//  3. the lanes fit the jobs in parallel (principal axis, least squares, p-bits)
+//  4. lane 0 picks the candidate with the smallest total error
+//  5. its subsets are improved by +-1 steps on every endpoint code (and p-bit flips in formats
+//     without alpha), one try per lane per round
+//  6. lane 0 packs the block
+// A block of one colour skips the partition estimates and tries only modes 6 and 5; a flat subset
+// is scored once for its single colour instead of pixel by pixel.
+// Control flow around barriers depends only on push constants, never on pixel data.
+// Opaque blocks always decode to alpha exactly 255 (alpha endpoints forced to the top code).
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 32) in;
 
 layout(std430, binding = 0) readonly buffer Pixels { uint px[]; };     // RGBA8 (R in the low byte)
 layout(std430, binding = 1) writeonly buffer Blocks { uvec4 blocks[]; };
+// BC7 partition and anchor tables (filled by the host; a dynamically indexed const array would
+// be copied to per-invocation scratch memory by some compilers)
+layout(std430, binding = 2) readonly buffer Tables { uint kPart2[64]; uint kAnchor2[64]; uint kPart3[16]; uint kAnchor3a[16]; uint kAnchor3b[16]; };
 
 layout(push_constant) uniform Params {
     uint width;          // padded frame width in pixels (multiple of 4)
     uint blocksX;        // width / 4
     uint startBlock;     // first block of this dispatch
     uint numBlocks;      // blocks in the whole frame
-    uint partitions;     // 2-subset partitions tried per mode (best estimates first)
-    uint partitions3;    // 3-subset (mode 0) partitions tried
-    uint iterations;     // least-squares passes while choosing
-    uint nudges;         // rounds of +-1 endpoint-code search on the winner
+    uint parts;          // 2-subset partitions tried for modes 1 / 3 / 7 (1..8)
+    uint parts3;         // 3-subset partitions tried for mode 0 (0..4)
+    uint iters;          // least-squares passes per job (1..4); + 16: p-bits by estimate only
+                         // (else every combination is fitted on the last pass; ~0.1 dB, faster)
+    uint nudges;         // rounds of +-1 endpoint search on the winner (0..8)
+#ifdef PP_DEBUG
+    uint forceMode;      // test bench: 0 = all modes, m + 1 = only mode m (mode 6 if m does not fit)
+#endif
 } pc;
+#ifdef PP_DEBUG
+layout(std430, binding = 3) writeonly buffer Dbg { uint dbg[]; };   // the winner's error per block
+#endif
 
-const uint kW2[4] = uint[4](0u, 21u, 43u, 64u);
-const uint kW3[8] = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
-const uint kW4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+const uint BPG = 2u;     // blocks per workgroup
+const uint MAXJ = 56u;   // jobs per block (opaque: 9 + 4*parts + 3*parts3 <= 53; alpha: 25 + 2*parts <= 41)
+const uint ALPHA_WEIGHT = 3u;   // alpha error weight in blocks with alpha (as the 1.2.0 shader)
 
-// 2-subset partitions: bit i = subset of pixel i; anchor pixel of subset 1
-const uint kPart2[64] = uint[64](0xccccu, 0x8888u, 0xeeeeu, 0xecc8u, 0xc880u, 0xfeecu, 0xfec8u, 0xec80u, 0xc800u, 0xffecu, 0xfe80u, 0xe800u, 0xffe8u, 0xff00u, 0xfff0u, 0xf000u, 0xf710u, 0x008eu, 0x7100u, 0x08ceu, 0x008cu, 0x7310u, 0x3100u, 0x8cceu, 0x088cu, 0x3110u, 0x6666u, 0x366cu, 0x17e8u, 0x0ff0u, 0x718eu, 0x399cu, 0xaaaau, 0xf0f0u, 0x5a5au, 0x33ccu, 0x3c3cu, 0x55aau, 0x9696u, 0xa55au, 0x73ceu, 0x13c8u, 0x324cu, 0x3bdcu, 0x6996u, 0xc33cu, 0x9966u, 0x0660u, 0x0272u, 0x04e4u, 0x4e40u, 0x2720u, 0xc936u, 0x936cu, 0x39c6u, 0x639cu, 0x9336u, 0x9cc6u, 0x817eu, 0xe718u, 0xccf0u, 0x0fccu, 0x7744u, 0xee22u);
-const uint kAnchor2[64] = uint[64](15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 2u, 8u, 2u, 2u, 8u, 8u, 15u, 2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u, 15u, 15u, 6u, 8u, 2u, 8u, 15u, 15u, 2u, 8u, 2u, 2u, 2u, 15u, 15u, 6u, 6u, 2u, 6u, 8u, 15u, 15u, 2u, 2u, 15u, 15u, 15u, 15u, 15u, 2u, 2u, 15u);
-// 3-subset partitions (mode 0 uses the first 16): 2 bits per pixel; anchors of subsets 1 and 2
-const uint kPart3[16] = uint[16](0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u, 0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u, 0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u, 0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u);
-const uint kAnchor3a[16] = uint[16](3u, 3u, 15u, 15u, 8u, 3u, 15u, 15u, 8u, 8u, 6u, 6u, 6u, 5u, 3u, 3u);
-const uint kAnchor3b[16] = uint[16](15u, 8u, 8u, 3u, 15u, 15u, 3u, 8u, 15u, 15u, 15u, 15u, 15u, 15u, 15u, 8u);
 
-// endpoint formats
-const uint EP_M6 = 0u;   // 7 bits + p-bit per endpoint (8-bit result), RGBA
-const uint EP_M3 = 1u;   // 7 bits + p-bit per endpoint, RGB
-const uint EP_M1 = 2u;   // 6 bits + one p-bit shared by both endpoints (7-bit result), RGB
-const uint EP_M7 = 3u;   // 5 bits + p-bit per endpoint (6-bit result), RGBA
-const uint EP_M5 = 4u;   // 7 bits, no p-bit, RGB
-const uint EP_M0 = 5u;   // 4 bits + p-bit per endpoint (5-bit result), RGB
-const uint EP_M4 = 6u;   // 5 bits, no p-bit, RGB
+shared uint  sPx[BPG * 16u];
+shared vec4  sPxF[BPG * 16u];        // the same pixels as floats (unpacked once)
+shared float sEst[BPG * 64u];        // modes 1 and 7 (opaque / alpha)
+shared float sEstB[BPG * 64u];       // mode 3
+shared float sT[BPG * 16u];          // each pixel's position along the block's principal axis
+shared float sEst3[BPG * 16u];
+shared uint  sNJob[BPG];
+shared uint  sJob[BPG * MAXJ];       // job descriptor (see jobDesc)
+shared uint  sJErr[BPG * MAXJ];
+shared uint  sJQ0[BPG * MAXJ];       // endpoint codes, 8 bits per channel
+shared uint  sJQ1[BPG * MAXJ];
+shared uint  sJP[BPG * MAXJ];        // p-bits: p0 | p1 << 1
+shared uvec2 sJIdx[BPG * MAXJ];      // 4-bit indices of the job's pixels
+shared uint  sWin[BPG * 2u];         // winner: first job, job count
+shared uint  sGo[BPG * 3u];          // refinement: did the last round improve this subset? (1 = go on)
+shared uint  sTErr[BPG * 16u];       // refinement: each lane's best try
+shared uint  sTQ0[BPG * 16u];
+shared uint  sTQ1[BPG * 16u];
+shared uint  sTP[BPG * 16u];
+shared uvec2 sTIdx[BPG * 16u];
 
-ivec4 P[16];        // the block (channels rotated while mode 5 rotations are tried)
-// alpha counts ALPHA_WEIGHT times in the error of blocks with alpha: a compositor shows alpha
-// errors against the background, so an alpha step costs more than the same step in one colour
-// (per channel; mode 4/5 rotations move the alpha weight along with the alpha channel)
-uvec4 gW = uvec4(1u);
-uint gScalarW = 1u;   // weight of the scalar channel (gW.w) captured by fitScalar
-const uint ALPHA_WEIGHT = 3u;
 
-// 16 indices of up to 4 bits packed in a uvec2 (pixels 0-7 in .x, 8-15 in .y): no local arrays
-uint gi(uvec2 v, uint i) { return (v[i >> 3u] >> ((i & 7u) * 4u)) & 15u; }
-void si(inout uvec2 v, uint i, uint x) { uint sh = (i & 7u) * 4u; v[i >> 3u] = (v[i >> 3u] & ~(15u << sh)) | (x << sh); }
-
-uint epBits(uint k) { return k == EP_M1 ? 6u : ((k == EP_M7 || k == EP_M4) ? 5u : (k == EP_M0 ? 4u : 7u)); }
-bool epAlpha(uint k) { return k == EP_M6 || k == EP_M7; }
-bool epHasP(uint k) { return k != EP_M5 && k != EP_M4; }
-uint weightOf(uint idxBits, uint i) { return idxBits == 2u ? kW2[i] : (idxBits == 3u ? kW3[i] : kW4[i]); }
-int expandBits(uint v, uint n) { return n >= 8u ? int(v) : int((v << (8u - n)) | (v >> (2u * n - 8u))); }
-
-// endpoint code -> 8-bit value
-int recon(uint q, uint p, uint k)
+// symmetric 4x4 matrix: diagonal d, upper triangle a = (01, 02, 03), b = (12, 13, 23)
+struct Sym { vec4 d; vec3 a; vec3 b; };
+Sym symZero() { Sym m; m.d = vec4(0.0); m.a = vec3(0.0); m.b = vec3(0.0); return m; }
+void symAdd(inout Sym m, vec4 p) { m.d += p * p; m.a += p.x * p.yzw; m.b += vec3(p.y * p.z, p.y * p.w, p.z * p.w); }
+Sym symSub(Sym m, Sym n) { m.d -= n.d; m.a -= n.a; m.b -= n.b; return m; }
+vec4 symMul(Sym m, vec4 v)
 {
-    uint n = epBits(k) + (epHasP(k) ? 1u : 0u);
-    return expandBits(epHasP(k) ? ((q << 1u) | p) : q, n);
+    return vec4(m.d.x * v.x + m.a.x * v.y + m.a.y * v.z + m.a.z * v.w,
+                m.a.x * v.x + m.d.y * v.y + m.b.x * v.z + m.b.y * v.w,
+                m.a.y * v.x + m.b.x * v.y + m.d.z * v.z + m.b.z * v.w,
+                m.a.z * v.x + m.b.y * v.y + m.b.z * v.z + m.d.w * v.w);
+}
+// power-iteration start: the column of the channel that varies most (the bounding-box diagonal
+// can be exactly perpendicular to the principal axis, e.g. for a red-to-blue edge)
+vec4 symStart(Sym m)
+{
+    vec4 c0 = vec4(m.d.x, m.a.x, m.a.y, m.a.z), c1 = vec4(m.a.x, m.d.y, m.b.x, m.b.y);
+    vec4 c2 = vec4(m.a.y, m.b.x, m.d.z, m.b.z), c3 = vec4(m.a.z, m.b.y, m.b.z, m.d.w);
+    vec4 v = c0; float best = m.d.x;
+    if (m.d.y > best) { v = c1; best = m.d.y; }
+    if (m.d.z > best) { v = c2; best = m.d.z; }
+    if (m.d.w > best) { v = c3; }
+    return v;
 }
 
-// best code for an 8-bit target with the given p-bit
-uint quantize1(float e, uint k, uint p)
+// ---- small helpers ---------------------------------------------------------------------------
+
+// (no dynamic indexing of vectors anywhere: some compilers put such vectors in scratch memory)
+uint comp(uvec4 v, uint c) { return c == 0u ? v.x : (c == 1u ? v.y : (c == 2u ? v.z : v.w)); }
+float compf(vec4 v, uint c) { return c == 0u ? v.x : (c == 1u ? v.y : (c == 2u ? v.z : v.w)); }
+uint gi(uvec2 v, uint i) { return ((i < 8u ? v.x : v.y) >> ((i & 7u) * 4u)) & 15u; }
+void si(inout uvec2 v, uint i, uint x)
 {
-    uint bits = epBits(k);
-    bool hasP = epHasP(k);
-    uint n = bits + (hasP ? 1u : 0u);
+    uint sh = (i & 7u) * 4u, m = ~(15u << sh), b = x << sh;
+    if (i < 8u) v.x = (v.x & m) | b; else v.y = (v.y & m) | b;
+}
+uint gq(uint q, uint c) { return (q >> (8u * c)) & 255u; }
+uint sq(uint q, uint c, uint x) { return (q & ~(255u << (8u * c))) | (x << (8u * c)); }
+
+// BC7 interpolation weight k of 2^ib (equals the format's tables for 2, 3 and 4 index bits)
+// (64k + n/2) / n with n = 3, 7 or 15, without a division: x * ceil(2^16 / n) >> 16 is exact for
+// these x (checked for every k); integer division is slow on GPUs and this runs for every pixel
+int weightOf(uint ib, uint k)
+{
+    uint n = (1u << ib) - 1u, m = ib == 2u ? 21846u : (ib == 3u ? 9363u : 4370u);
+    return int(((64u * k + (n >> 1u)) * m) >> 16u);
+}
+int expandBits(uint v, uint n) { return n >= 8u ? int(v) : int((v << (8u - n)) | (v >> (2u * n - 8u))); }
+
+vec4 pixelRot(vec4 p, uint rot)   // mode 4/5 rotation: swap channel rot-1 with alpha
+{
+    if (rot == 1u) p = p.wyzx; else if (rot == 2u) p = p.xwzy; else if (rot == 3u) p = p.xywz;
+    return p;
+}
+
+uint mask3(uint part, uint s)
+{
+    uint m = 0u, v = kPart3[part];
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) if (((v >> (2u * i)) & 3u) == s) m |= 1u << i;
+    return m;
+}
+
+// ---- jobs ------------------------------------------------------------------------------------
+// descriptor: mode 0-2 | sub 3-4 | rot 5-6 | sel 7 | part 8-13 | cand 14-19
+
+uint jobDesc(uint mode, uint sub, uint rot, uint sel, uint part, uint cand)
+{ return mode | (sub << 3u) | (rot << 5u) | (sel << 7u) | (part << 8u) | (cand << 14u); }
+uint jMode(uint d) { return d & 7u; }
+uint jSub(uint d)  { return (d >> 3u) & 3u; }
+uint jRot(uint d)  { return (d >> 5u) & 3u; }
+uint jSel(uint d)  { return (d >> 7u) & 1u; }
+uint jPart(uint d) { return (d >> 8u) & 63u; }
+uint jCand(uint d) { return (d >> 14u) & 63u; }
+
+struct JP {
+    uint mask;     // pixels of this subset
+    uint epb;      // endpoint code bits (without p-bit)
+    uint pmode;    // 0 none, 1 one p-bit shared by both endpoints, 2 one p-bit per endpoint
+    uint ib;       // index bits
+    uint rot;
+    uvec4 cw;      // error weight per (rotated) channel; 0 = channel not fitted by this job
+    uint force;    // channels forced to the top code (opaque alpha), bit per channel
+    bool pForce;   // p-bits forced to 1 (opaque mode 6: alpha code 127 + p 1 = 255)
+};
+
+JP jobParams(uint d, bool opaque)
+{
+    JP j;
+    uint mode = jMode(d), sub = jSub(d), rot = jRot(d), sel = jSel(d), part = jPart(d);
+    uvec4 w = uvec4(1u, 1u, 1u, opaque ? 1u : ALPHA_WEIGHT);
+    if (rot == 1u) w = w.wyzx; else if (rot == 2u) w = w.xwzy; else if (rot == 3u) w = w.xywz;
+    j.rot = rot; j.force = 0u; j.pForce = false;
+    j.mask = 0xFFFFu;
+    if (mode == 1u || mode == 3u || mode == 7u) j.mask = sub == 0u ? (~kPart2[part] & 0xFFFFu) : kPart2[part];
+    else if (mode == 0u) j.mask = mask3(part, sub);
+    j.cw = uvec4(w.xyz, 0u);
+    if (mode == 0u)      { j.epb = 4u; j.pmode = 2u; j.ib = 3u; }
+    else if (mode == 1u) { j.epb = 6u; j.pmode = 1u; j.ib = 3u; }
+    else if (mode == 3u) { j.epb = 7u; j.pmode = 2u; j.ib = 2u; }
+    else if (mode == 7u) { j.epb = 5u; j.pmode = 2u; j.ib = 2u; j.cw = w; }
+    else if (mode == 6u) {
+        j.epb = 7u; j.pmode = 2u; j.ib = 4u;
+        if (opaque) { j.force = 8u; j.pForce = true; } else j.cw = w;
+    } else {   // modes 4 and 5: sub 0 = colour (rotated xyz), sub 1 = scalar (rotated w)
+        bool m5 = mode == 5u;
+        if (sub == 0u) { j.epb = m5 ? 7u : 5u; j.ib = (m5 || sel == 0u) ? 2u : 3u; }
+        else           { j.epb = m5 ? 8u : 6u; j.ib = (m5 || sel == 1u) ? 2u : 3u; j.cw = uvec4(0u, 0u, 0u, w.w); }
+        j.pmode = 0u;
+        // opaque: the original alpha sits in rotated channel rot-1 (colour part) or w (scalar, rot 0)
+        if (opaque) {
+            if (sub == 0u && rot != 0u) { j.force = 1u << (rot - 1u); j.cw *= uvec4(uvec3(notEqual(uvec3(rot), uvec3(1u, 2u, 3u))), 1u); }
+            if (sub == 1u && rot == 0u) { j.force = 8u; j.cw.w = 0u; }
+        }
+    }
+    return j;
+}
+
+int recon(uint q, uint p, JP j)
+{
+    bool hasP = j.pmode != 0u;
+    return expandBits(hasP ? ((q << 1u) | p) : q, j.epb + (hasP ? 1u : 0u));
+}
+
+ivec4 reconEP(uint q, uint p, JP j)
+{
+    ivec4 e;
+    e.x = (j.force & 1u) != 0u ? 255 : recon(gq(q, 0u), p, j);
+    e.y = (j.force & 2u) != 0u ? 255 : recon(gq(q, 1u), p, j);
+    e.z = (j.force & 4u) != 0u ? 255 : recon(gq(q, 2u), p, j);
+    e.w = (j.force & 8u) != 0u ? 255 : recon(gq(q, 3u), p, j);
+    return e;
+}
+
+uint maxCode(JP j) { return (1u << j.epb) - 1u; }
+
+// best code for an 8-bit target with the given p-bit
+uint quant(float e, uint p, JP j)
+{
+    bool hasP = j.pmode != 0u;
+    uint n = j.epb + (hasP ? 1u : 0u);
     int q0 = int(round((e * float((1u << n) - 1u) / 255.0 - (hasP ? float(p) : 0.0)) / (hasP ? 2.0 : 1.0)));
+    int target = int(round(e)), mq = int(maxCode(j));
     uint best = 0u; int bestErr = 1 << 30;
-    int target = int(round(e));
     for (int d = -1; d <= 1; ++d) {
-        int q = clamp(q0 + d, 0, int((1u << bits) - 1u));
-        int err = abs(recon(uint(q), p, k) - target);
+        int q = clamp(q0 + d, 0, mq);
+        int err = abs(recon(uint(q), p, j) - target);
         if (err < bestErr) { bestErr = err; best = uint(q); }
     }
     return best;
 }
 
-// nearest palette entries for the pixels in mask; returns the squared error
-uint assignIndices(uint mask, ivec4 e0, ivec4 e1, uint idxBits, bool alpha, inout uvec2 idx)
+uint quantAll(vec4 v, uint p, JP j)
 {
-    int n = 1 << idxBits;
-    ivec4 d = e1 - e0;
-    if (!alpha) d.w = 0;
-    float dd = float(dot(d, d));
+    uint q = 0u;
+    for (uint c = 0u; c < 4u; ++c) {
+        uint x = ((j.force >> c) & 1u) != 0u ? maxCode(j) : (comp(j.cw, c) != 0u ? quant(compf(v, c), p, j) : 0u);
+        q = sq(q, c, x);
+    }
+    return q;
+}
+
+// nearest palette entries for the job's pixels; returns the weighted squared error
+uint assign(uint base, JP j, ivec4 e0, ivec4 e1, inout uvec2 idx)
+{
+    int n = 1 << j.ib;
+    vec4 on = vec4(notEqual(j.cw, uvec4(0u)));
+    vec4 d = vec4(e1 - e0) * on;
+    float dd = dot(d, d);
     float scale = dd > 0.0 ? float(n - 1) / dd : 0.0;
+    vec4 f0 = vec4(e0);
     uint total = 0u;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-        if (((mask >> i) & 1u) == 0u) continue;
-        ivec4 p = P[i];
-        if (!alpha) p.w = 0;
-        int k0 = clamp(int(round(float(dot(p - e0, d)) * scale)), 0, n - 1);
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+        if (((j.mask >> i) & 1u) == 0u) continue;
+        vec4 pf = pixelRot(sPxF[base + i], j.rot);
+        ivec4 pi = ivec4(pf);
+        int k0 = clamp(int(round(dot(pf - f0, d) * scale)), 0, n - 1);
         uint best = 0u, bestErr = 0xFFFFFFFFu;
         for (int k = max(k0 - 1, 0); k <= min(k0 + 1, n - 1); ++k) {
-            int w = int(weightOf(idxBits, uint(k)));
-            ivec4 e = (((64 - w) * e0 + w * e1 + 32) >> 6) - P[i];
-            if (!alpha) e.w = 0;
+            int w = weightOf(j.ib, uint(k));
+            ivec4 e = (((64 - w) * e0 + w * e1 + 32) >> 6) - pi;
             uvec4 e2 = uvec4(e * e);
-            uint err = e2.x * gW.x + e2.y * gW.y + e2.z * gW.z + e2.w * gW.w;
+            uint err = e2.x * j.cw.x + e2.y * j.cw.y + e2.z * j.cw.z + e2.w * j.cw.w;
             if (err < bestErr) { bestErr = err; best = uint(k); }
         }
         si(idx, i, best);
@@ -124,489 +264,534 @@ uint assignIndices(uint mask, ivec4 e0, ivec4 e1, uint idxBits, bool alpha, inou
     return total;
 }
 
-// power-iteration start: the covariance column of the channel that varies most. (The bounding-box
-// diagonal can be exactly perpendicular to the principal axis, e.g. for a red-to-blue edge.)
-vec4 startAxis(mat4 cov)
+// the job's result
+uint rErr, rQ0, rQ1, rP; uvec2 rIdx;
+
+void tryCodes(uint base, JP j, uint q0, uint q1, uint p0, uint p1, inout uvec2 itIdx, inout uint itErr)
 {
-    uint c = 0u;
-    for (uint i = 1u; i < 4u; ++i) if (cov[i][i] > cov[c][c]) c = i;
-    vec4 v = cov[c];
-    return dot(v, v) > 1e-12 ? v : vec4(1.0, 1.0, 1.0, 0.0);
+    uvec2 idx = uvec2(0u);
+    uint err = assign(base, j, reconEP(q0, p0, j), reconEP(q1, p1, j), idx);
+    if (err < itErr) { itErr = err; itIdx = idx; }
+    if (err < rErr) { rErr = err; rQ0 = q0; rQ1 = q1; rP = p0 | (p1 << 1u); rIdx = idx; }
 }
 
-// principal-axis endpoints of the pixels in mask
-void initialEndpoints(uint mask, bool alpha, out vec4 lo, out vec4 hi)
+// a flat subset (every pixel the same colour): the best palette entry for that one colour, scored
+// once and counted for each pixel (= what assign() finds, without looping over the pixels)
+uint flatEval(JP j, ivec4 px, float cnt, ivec4 e0, ivec4 e1, out uint bestK)
 {
+    uint n = 1u << j.ib, best = 0xFFFFFFFFu; bestK = 0u;
+    [[dont_unroll]] for (uint k = 0u; k < n; ++k) {
+        int w = weightOf(j.ib, k);
+        ivec4 e = (((64 - w) * e0 + w * e1 + 32) >> 6) - px;
+        uvec4 e2 = uvec4(e * e);
+        uint err = e2.x * j.cw.x + e2.y * j.cw.y + e2.z * j.cw.z + e2.w * j.cw.w;
+        if (err < best) { best = err; bestK = k; }
+    }
+    return best * uint(cnt);
+}
+
+void tryCodesFlat(JP j, ivec4 px, float cnt, uint q0, uint q1, uint p0, uint p1)
+{
+    uint k;
+    uint err = flatEval(j, px, cnt, reconEP(q0, p0, j), reconEP(q1, p1, j), k);
+    if (err < rErr) {
+        rErr = err; rQ0 = q0; rQ1 = q1; rP = p0 | (p1 << 1u);
+        uint v = k * 0x11111111u;   // every pixel of the subset gets entry k (others are ignored)
+        rIdx = uvec2(v, v);
+    }
+}
+
+bool gFastP = false;   // p-bits by estimate only (pc.iters + 16)
+
+void fitJob(uint base, JP j, uint iters)
+{
+    vec4 on = vec4(notEqual(j.cw, uvec4(0u)));
+    // mean and covariance of the fitted channels
     vec4 mean = vec4(0.0), mn = vec4(255.0), mx = vec4(0.0);
     float cnt = 0.0;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i)
-        if (((mask >> i) & 1u) != 0u) { vec4 p = vec4(P[i]); mean += p; mn = min(mn, p); mx = max(mx, p); cnt += 1.0; }
-    mean /= max(cnt, 1.0);
-    if (!alpha) { mean.w = 255.0; mn.w = 255.0; mx.w = 255.0; }
-    mat4 cov = mat4(0.0);
-    [[unroll]] for (uint i = 0u; i < 16u; ++i)
-        if (((mask >> i) & 1u) != 0u) {
-            vec4 d = vec4(P[i]) - mean;
-            if (!alpha) d.w = 0.0;
-            cov += outerProduct(d, d);
-        }
-    if (dot(mx - mn, mx - mn) < 1e-6) { lo = mean; hi = mean; return; }
-    vec4 axis = startAxis(cov);
-    for (int it = 0; it < 4; ++it) {
-        vec4 v = cov * axis;
-        float l = length(v);
-        if (l < 1e-6) break;
-        axis = v / l;
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+        if (((j.mask >> i) & 1u) == 0u) continue;
+        vec4 p = pixelRot(sPxF[base + i], j.rot) * on;
+        mean += p; mn = min(mn, p); mx = max(mx, p); cnt += 1.0;
     }
-    axis = normalize(axis);
-    float tmin = 1e9, tmax = -1e9;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i)
-        if (((mask >> i) & 1u) != 0u) {
-            vec4 d = vec4(P[i]) - mean;
-            if (!alpha) d.w = 0.0;
-            float t = dot(d, axis);
+    mean /= max(cnt, 1.0);
+    Sym cov = symZero();
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+        if (((j.mask >> i) & 1u) == 0u) continue;
+        symAdd(cov, pixelRot(sPxF[base + i], j.rot) * on - mean);
+    }
+    vec4 lo = mean, hi = mean;
+    bool isFlat = dot(mx - mn, mx - mn) <= 1e-6;
+    ivec4 flatPx = ivec4(round(mean));   // the subset's colour when it is flat (fitted channels)
+    if (!isFlat) {
+        vec4 axis = symStart(cov);
+        for (int it = 0; it < 4; ++it) { vec4 v = symMul(cov, axis); float l = length(v); if (l < 1e-6) break; axis = v / l; }
+        if (dot(axis, axis) < 1e-12) axis = on;
+        axis = normalize(axis);
+        float tmin = 1e9, tmax = -1e9;
+        [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+            if (((j.mask >> i) & 1u) == 0u) continue;
+            float t = dot(pixelRot(sPxF[base + i], j.rot) * on - mean, axis);
             tmin = min(tmin, t); tmax = max(tmax, t);
         }
-    lo = clamp(mean + tmin * axis, 0.0, 255.0);
-    hi = clamp(mean + tmax * axis, 0.0, 255.0);
-}
-
-// least-squares endpoints for fixed indices
-void refineEndpoints(uint mask, uint idxBits, uvec2 idx, inout vec4 lo, inout vec4 hi)
-{
-    float a = 0.0, b = 0.0, c = 0.0;
-    vec4 x = vec4(0.0), y = vec4(0.0);
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-        if (((mask >> i) & 1u) == 0u) continue;
-        float t = float(weightOf(idxBits, gi(idx, i))) / 64.0, s = 1.0 - t;
-        vec4 p = vec4(P[i]);
-        a += s * s; b += s * t; c += t * t;
-        x += s * p; y += t * p;
+        lo = clamp(mean + tmin * axis, 0.0, 255.0);
+        hi = clamp(mean + tmax * axis, 0.0, 255.0);
     }
-    float det = a * c - b * b;
-    if (abs(det) < 1e-6) return;
-    lo = clamp((c * x - b * y) / det, 0.0, 255.0);
-    hi = clamp((a * y - b * x) / det, 0.0, 255.0);
-}
 
-// ---- one subset ----------------------------------------------------------------------------
-
-uint  rErr;
-uvec4 rQ0, rQ1;    // endpoint codes (without p-bit)
-uint  rP0, rP1;
-uvec2 rIdx;        // indices of the subset's pixels (others untouched)
-
-// codes -> 8-bit endpoint; formats without alpha decode to 255 (opaque mode 6: code 127, p 1)
-ivec4 reconEP(uvec4 q, uint p, uint k)
-{
-    return ivec4(recon(q.x, p, k), recon(q.y, p, k), recon(q.z, p, k), epAlpha(k) ? recon(q.w, p, k) : 255);
-}
-
-// fit one subset with endpoint format k; opaque: alpha must decode to 255
-void fitSubset(uint mask, uint k, uint idxBits, bool opaque, uint iters, uint nudges)
-{
-    bool alpha = epAlpha(k) && !opaque;      // alpha is fitted (else 255)
-    bool useA = epAlpha(k);                  // alpha counted in the error
-    bool hasP = epHasP(k), sharedP = k == EP_M1;
-    vec4 lo, hi;
-    initialEndpoints(mask, alpha, lo, hi);
-
-    rErr = 0xFFFFFFFFu;
+    rErr = 0xFFFFFFFFu; rQ0 = 0u; rQ1 = 0u; rP = 0u; rIdx = uvec2(0u);
     uvec2 idx = uvec2(0u);
-    uint combos = !hasP ? 1u : (sharedP ? 2u : 4u);
-
-    // choosing (no nudges): p-bits picked per endpoint by its own rounding error, one index pass
-    // per iteration; finishing: every p-bit combination is tried
-    bool allP = nudges > 0u;
-    for (uint it = 0u; it < max(iters, 1u); ++it) {
+    for (uint it = 0u; it < iters; ++it) {
         uint itErr = 0xFFFFFFFFu;
         uvec2 itIdx = idx;
+        // p-bits: each endpoint's own rounding error decides (all combinations on the last pass)
+        bool last = it + 1u == iters;
+        uint combos = j.pmode == 0u ? 1u : (j.pmode == 1u ? 2u : 4u);
         uint bp0 = 0u, bp1 = 0u;
-        if (hasP && !allP && !(k == EP_M6 && opaque)) {
-            uint err0[2], err1[2];
-            for (uint p = 0u; p < 2u; ++p) {
-                err0[p] = 0u; err1[p] = 0u;
-                for (uint c = 0u; c < (alpha ? 4u : 3u); ++c) {
-                    int d0 = recon(quantize1(lo[c], k, p), p, k) - int(round(lo[c]));
-                    int d1 = recon(quantize1(hi[c], k, p), p, k) - int(round(hi[c]));
-                    err0[p] += uint(d0 * d0); err1[p] += uint(d1 * d1);
-                }
-            }
-            if (sharedP) { bp0 = bp1 = (err0[1] + err1[1] < err0[0] + err1[0]) ? 1u : 0u; }
-            else { bp0 = err0[1] < err0[0] ? 1u : 0u; bp1 = err1[1] < err1[0] ? 1u : 0u; }
-        }
-        for (uint cb = 0u; cb < combos; ++cb) {
-            uint p0 = cb & 1u, p1 = sharedP ? p0 : (cb >> 1u);
-            // opaque mode 6: both p-bits 1 so that alpha code 127 decodes to exactly 255
-            if (k == EP_M6 && opaque) { if (cb != 3u) continue; }
-            else if (hasP && !allP && (p0 != bp0 || p1 != bp1)) continue;
-            uvec4 q0, q1;
+        if (j.pForce) { bp0 = 1u; bp1 = 1u; combos = 1u; }
+        else if (j.pmode != 0u) {
+            uint e00 = 0u, e01 = 0u, e10 = 0u, e11 = 0u;   // e<endpoint><p>
             for (uint c = 0u; c < 4u; ++c) {
-                if (c == 3u && !epAlpha(k)) { q0[c] = 0u; q1[c] = 0u; continue; }
-                q0[c] = (c == 3u && opaque) ? 127u : quantize1(lo[c], k, p0);
-                q1[c] = (c == 3u && opaque) ? 127u : quantize1(hi[c], k, p1);
+                if (comp(j.cw, c) == 0u) continue;
+                float l = compf(lo, c), h = compf(hi, c);
+                int a = recon(quant(l, 0u, j), 0u, j) - int(round(l)); e00 += uint(a * a);
+                a = recon(quant(l, 1u, j), 1u, j) - int(round(l));     e01 += uint(a * a);
+                a = recon(quant(h, 0u, j), 0u, j) - int(round(h));     e10 += uint(a * a);
+                a = recon(quant(h, 1u, j), 1u, j) - int(round(h));     e11 += uint(a * a);
             }
-            uvec2 cIdx = idx;
-            uint err = assignIndices(mask, reconEP(q0, p0, k), reconEP(q1, p1, k), idxBits, useA, cIdx);
-            if (err < itErr) { itErr = err; itIdx = cIdx; }
-            if (err < rErr) { rErr = err; rQ0 = q0; rQ1 = q1; rP0 = p0; rP1 = p1; rIdx = cIdx; }
+            if (j.pmode == 1u) { bp0 = bp1 = (e01 + e11 < e00 + e10) ? 1u : 0u; }
+            else { bp0 = e01 < e00 ? 1u : 0u; bp1 = e11 < e10 ? 1u : 0u; }
         }
-        if (rErr == 0u) return;
+        if (!last || gFastP) combos = 1u;
+        [[dont_unroll]] for (uint cb = 0u; cb < combos; ++cb) {
+            uint p0 = bp0, p1 = bp1;
+            if (combos > 1u) { p0 = cb & 1u; p1 = j.pmode == 1u ? p0 : (cb >> 1u); }
+            if (isFlat) tryCodesFlat(j, flatPx, cnt, quantAll(lo, p0, j), quantAll(hi, p1, j), p0, p1);
+            else tryCodes(base, j, quantAll(lo, p0, j), quantAll(hi, p1, j), p0, p1, itIdx, itErr);
+        }
+        if (rErr == 0u || last || isFlat) break;
         idx = itIdx;
-        refineEndpoints(mask, idxBits, idx, lo, hi);
+        // least-squares endpoints for these indices
+        float a = 0.0, b = 0.0, cc = 0.0;
+        vec4 x = vec4(0.0), y = vec4(0.0);
+        [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+            if (((j.mask >> i) & 1u) == 0u) continue;
+            float t = float(weightOf(j.ib, gi(idx, i))) / 64.0, s = 1.0 - t;
+            vec4 p = pixelRot(sPxF[base + i], j.rot) * on;
+            a += s * s; b += s * t; cc += t * t; x += s * p; y += t * p;
+        }
+        float det = a * cc - b * b;
+        if (abs(det) < 1e-6) continue;
+        lo = clamp((cc * x - b * y) / det, 0.0, 255.0);
+        hi = clamp((a * y - b * x) / det, 0.0, 255.0);
     }
 
-    // +-1 on each endpoint code while it helps: finds pairs that only reach a colour together
-    // through an interpolated index (a flat colour whose channels need different p-bits, ...)
-    int maxq = int((1u << epBits(k)) - 1u);
-    uint nch = alpha ? 4u : 3u;
-    for (uint round = 0u; round < nudges && rErr > 0u; ++round) {
-        bool improved = false;
-        for (uint ep = 0u; ep < 2u; ++ep)
-            for (uint c = 0u; c < nch; ++c)
-                for (int d = -1; d <= 1; d += 2) {
-                    uvec4 q0 = rQ0, q1 = rQ1;
-                    int q = int(ep == 0u ? q0[c] : q1[c]) + d;
-                    if (q < 0 || q > maxq) continue;
-                    if (ep == 0u) q0[c] = uint(q); else q1[c] = uint(q);
-                    uvec2 cIdx = rIdx;
-                    uint err = assignIndices(mask, reconEP(q0, rP0, k), reconEP(q1, rP1, k), idxBits, useA, cIdx);
-                    if (err < rErr) { rErr = err; rQ0 = q0; rQ1 = q1; rIdx = cIdx; improved = true; }
+    // one isFlat colour: a value the endpoint codes cannot hold exactly can often be reached by an
+    // interpolated palette entry between two neighbouring codes (e.g. 128 with 7-bit codes: 126 and
+    // 129 at index weight 43/64). Try a few interior indices with the endpoints solved per channel.
+    if (isFlat && rErr > 0u) {
+        uint n = 1u << j.ib;
+        uint combos = j.pForce || j.pmode == 0u ? 1u : (j.pmode == 1u ? 2u : 4u);
+        [[dont_unroll]] for (uint kk = 0u; kk < 3u; ++kk) {
+            uint k = kk == 0u ? 1u : (kk == 1u ? n >> 1u : n - 2u);
+            if (kk == 2u && k == (n >> 1u)) continue;   // 2-bit indices: only 1 and 2
+            int w = weightOf(j.ib, k);
+            [[dont_unroll]] for (uint cb = 0u; cb < combos; ++cb) {
+                uint p0 = j.pForce ? 1u : (cb & 1u), p1 = j.pForce ? 1u : (j.pmode == 1u ? p0 : (cb >> 1u));
+                uint q0 = 0u, q1 = 0u;
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint b0 = 0u, b1 = 0u;
+                    if (((j.force >> c) & 1u) != 0u) { b0 = maxCode(j); b1 = b0; }
+                    else if (comp(j.cw, c) != 0u) {
+                        float v = compf(mean, c);
+                        int target = int(round(v)), bestE = 1 << 30;
+                        int a0 = int(quant(v, p0, j)), mq = int(maxCode(j));
+                        for (int d0 = -1; d0 <= 1; ++d0) {
+                            int c0 = clamp(a0 + d0, 0, mq);
+                            int r0 = recon(uint(c0), p0, j);
+                            // endpoint 1 so that the entry at weight w lands on the target
+                            float want = (64.0 * float(target) - float(64 - w) * float(r0)) / float(w);
+                            int a1 = int(quant(clamp(want, 0.0, 255.0), p1, j));
+                            for (int d1 = -1; d1 <= 1; ++d1) {
+                                int c1 = clamp(a1 + d1, 0, mq);
+                                int e = abs((((64 - w) * r0 + w * recon(uint(c1), p1, j) + 32) >> 6) - target);
+                                if (e < bestE) { bestE = e; b0 = uint(c0); b1 = uint(c1); }
+                            }
+                        }
+                    }
+                    q0 = sq(q0, c, b0); q1 = sq(q1, c, b1);
                 }
-        if (!improved) break;
-    }
-}
-
-// modes 4 and 5: the separate scalar channel (in .w after rotation). Mode 5: 8-bit endpoints,
-// 2-bit indices; mode 4: 6-bit endpoints, 3- or 2-bit indices (the index-selection bit).
-uint sErr, sQ0, sQ1;
-uvec2 sIdx;
-
-uint scalarError(int e0, int e1, uint idxBits, inout uvec2 ti)
-{
-    uint n = 1u << idxBits;
-    uint err = 0u;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-        uint bi = 0u, be = 0xFFFFFFFFu;
-        for (uint kk = 0u; kk < n; ++kk) {
-            int w = int(weightOf(idxBits, kk));
-            int d = (((64 - w) * e0 + w * e1 + 32) >> 6) - P[i].w;
-            if (uint(d * d) < be) { be = uint(d * d); bi = kk; }
+                tryCodesFlat(j, flatPx, cnt, q0, q1, p0, p1);
+            }
         }
-        si(ti, i, bi); err += be;
     }
-    return err;
-}
-
-uint quantScalar(float e, uint bits)
-{
-    int maxq = int((1u << bits) - 1u);
-    int q0 = clamp(int(round(e * float(maxq) / 255.0)), 0, maxq);
-    uint best = uint(q0); int bestErr = 1 << 30;
-    for (int d = -1; d <= 1; ++d) {
-        int q = clamp(q0 + d, 0, maxq);
-        int err = abs(expandBits(uint(q), bits) - int(round(e)));
-        if (err < bestErr) { bestErr = err; best = uint(q); }
-    }
-    return best;
-}
-
-void fitScalar(uint bits, uint idxBits, uint nudges)
-{
-    gScalarW = gW.w;
-    float lo = 255.0, hi = 0.0;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) { lo = min(lo, float(P[i].w)); hi = max(hi, float(P[i].w)); }
-    sErr = 0xFFFFFFFFu;
-    uvec2 ti = uvec2(0u);
-    for (uint it = 0u; it < 2u; ++it) {
-        uint q0 = quantScalar(lo, bits), q1 = quantScalar(hi, bits);
-        uint err = scalarError(expandBits(q0, bits), expandBits(q1, bits), idxBits, ti);
-        if (err < sErr) { sErr = err; sIdx = ti; sQ0 = q0; sQ1 = q1; }
-        if (sErr == 0u) return;
-        float a = 0.0, b = 0.0, c = 0.0, x = 0.0, y = 0.0;
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-            float t = float(weightOf(idxBits, gi(ti, i))) / 64.0, s = 1.0 - t;
-            a += s * s; b += s * t; c += t * t; x += s * float(P[i].w); y += t * float(P[i].w);
-        }
-        float det = a * c - b * b;
-        if (abs(det) < 1e-6) break;
-        lo = clamp((c * x - b * y) / det, 0.0, 255.0); hi = clamp((a * y - b * x) / det, 0.0, 255.0);
-    }
-    int maxq = int((1u << bits) - 1u);
-    for (uint round = 0u; round < nudges && sErr > 0u; ++round) {
-        bool improved = false;
-        for (uint t = 0u; t < 4u; ++t) {
-            int q0 = int(sQ0), q1 = int(sQ1);
-            if (t < 2u) q0 += t == 0u ? -1 : 1; else q1 += t == 2u ? -1 : 1;
-            if (q0 < 0 || q0 > maxq || q1 < 0 || q1 > maxq) continue;
-            uint err = scalarError(expandBits(uint(q0), bits), expandBits(uint(q1), bits), idxBits, ti);
-            if (err < sErr) { sErr = err; sIdx = ti; sQ0 = uint(q0); sQ1 = uint(q1); improved = true; }
-        }
-        if (!improved) break;
-    }
-}
-
-void rotate(uint r)   // mode 4/5 rotation: swap channel r-1 with alpha (its own inverse)
-{
-    if (r == 0u) return;
-    uint tw = gW[r - 1u]; gW[r - 1u] = gW.w; gW.w = tw;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) { int t = P[i][r - 1u]; P[i][r - 1u] = P[i].w; P[i].w = t; }
 }
 
 // ---- partition estimates: what remains after a best-fit line through each subset -----------
 
-// sums over a subset: count, sum, sum of outer products
-float gN; vec4 gS; mat4 gQ;
-void sums(uint mask, bool alpha)
-{
-    gN = 0.0; gS = vec4(0.0); gQ = mat4(0.0);
-    [[unroll]] for (uint i = 0u; i < 16u; ++i)
-        if (((mask >> i) & 1u) != 0u) {
-            vec4 p = vec4(P[i]); if (!alpha) p.w = 0.0;
-            gN += 1.0; gS += p; gQ += outerProduct(p, p);
-        }
-}
-
-float residualOf(float n, vec4 s, mat4 q, bool alpha)
+float residualOf(float n, vec4 s, Sym q)
 {
     if (n < 1.5) return 0.0;
-    mat4 sc = q - outerProduct(s, s) / n;
-    float tr = sc[0][0] + sc[1][1] + sc[2][2] + sc[3][3];
-    vec4 v = startAxis(sc);
-    for (int it = 0; it < 3; ++it) { vec4 w = sc * v; float l = length(w); if (l < 1e-6) break; v = w / l; }
-    return max(tr - dot(v, sc * v), 0.0);
+    Sym sc = q;   // scatter about the mean: q - s s^T / n
+    vec4 m = s / n;
+    sc.d -= s * m; sc.a -= s.x * m.yzw; sc.b -= vec3(s.y * m.z, s.y * m.w, s.z * m.w);
+    float tr = sc.d.x + sc.d.y + sc.d.z + sc.d.w;
+    vec4 v = symStart(sc);
+    if (dot(v, v) < 1e-12) return max(tr, 0.0);
+    for (int it = 0; it < 3; ++it) { vec4 w = symMul(sc, v); float l = length(w); if (l < 1e-6) break; v = w / l; }
+    v = normalize(v);
+    return max(tr - dot(v, symMul(sc, v)), 0.0);
 }
 
-float residual(uint mask, bool alpha) { sums(mask, alpha); return residualOf(gN, gS, gQ, alpha); }
-
-uint mask3(uint part, uint s)
+float gN; vec4 gS; Sym gQ;
+void sums(uint base, uint mask, vec4 on)
 {
-    uint m = 0u;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) if (((kPart3[part] >> (2u * i)) & 3u) == s) m |= 1u << i;
-    return m;
+    gN = 0.0; gS = vec4(0.0); gQ = symZero();
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+        if (((mask >> i) & 1u) == 0u) continue;
+        vec4 p = pixelRot(sPxF[base + i], 0u) * on;
+        gN += 1.0; gS += p; symAdd(gQ, p);
+    }
 }
 
-// ---- packing -------------------------------------------------------------------------------
+// one 2-subset partition: best-fit-line residual of both subsets, plus the rounding error of 4
+// (2-bit) and 8 (3-bit) palette entries along the principal axis; two passes over the pixels
+void estimatePart(uint base, uint m1, vec4 on, float tN, vec4 tS, Sym tQ, bool want3, out float e2, out float e3)
+{
+    float n1 = 0.0; vec4 s1 = vec4(0.0); Sym q1 = symZero();
+    float lo0 = 1e9, hi0 = -1e9, lo1 = 1e9, hi1 = -1e9;
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+        float t = sT[base + i];
+        if (((m1 >> i) & 1u) != 0u) {
+            vec4 p = pixelRot(sPxF[base + i], 0u) * on;
+            n1 += 1.0; s1 += p; symAdd(q1, p);
+            lo1 = min(lo1, t); hi1 = max(hi1, t);
+        } else { lo0 = min(lo0, t); hi0 = max(hi0, t); }
+    }
+    float r = residualOf(n1, s1, q1) + residualOf(tN - n1, tS - s1, symSub(tQ, q1));
+    // steps between palette entries (0 = flat span, no rounding error)
+    float d0 = hi0 - lo0, d1 = hi1 - lo1;
+    vec2 st0 = d0 > 1e-3 ? vec2(d0 / 3.0, d0 / 7.0) : vec2(0.0);
+    vec2 st1 = d1 > 1e-3 ? vec2(d1 / 3.0, d1 / 7.0) : vec2(0.0);
+    vec2 acc = vec2(0.0);
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
+        bool in1 = ((m1 >> i) & 1u) != 0u;
+        vec2 st = in1 ? st1 : st0;
+        float x = sT[base + i] - (in1 ? lo1 : lo0);
+        vec2 f = st.x > 0.0 ? vec2(x) / st : vec2(0.0);
+        f -= round(f);
+        acc += f * f * st * st;
+    }
+    e2 = r + acc.x;
+    e3 = r + (want3 ? acc.y : acc.x);
+}
+
+// error of spreading `levels` + 1 evenly spaced palette entries over a subset's span of the
+// principal axis: the part of the error a best-fit line does not show (for a block of greys,
+// every partition fits a line equally well; how far apart each subset's values lie decides)
+float quantErr(uint base, uint mask, float levels)
+{
+    float lo = 1e9, hi = -1e9;
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i)
+        if (((mask >> i) & 1u) != 0u) { float t = sT[base + i]; lo = min(lo, t); hi = max(hi, t); }
+    if (hi - lo < 1e-3) return 0.0;
+    float step = (hi - lo) / levels, e = 0.0;
+    [[dont_unroll]] for (uint i = 0u; i < 16u; ++i)
+        if (((mask >> i) & 1u) != 0u) { float x = (sT[base + i] - lo) / step; float f = x - round(x); e += f * f; }
+    return e * step * step;
+}
+
+// ---- packing ---------------------------------------------------------------------------------
 
 void put(inout uvec4 b, inout uint pos, uint v, uint n)
 {
     uint w = pos >> 5u, off = pos & 31u;
-    b[w] |= v << off;
-    if (off + n > 32u) b[w + 1u] |= v >> (32u - off);
+    uint lo = v << off, hi = off + n > 32u ? v >> (32u - off) : 0u;   // off + n > 32 implies off > 0
+    b.x |= w == 0u ? lo : 0u;
+    b.y |= w == 1u ? lo : (w == 0u ? hi : 0u);
+    b.z |= w == 2u ? lo : (w == 1u ? hi : 0u);
+    b.w |= w == 3u ? lo : (w == 2u ? hi : 0u);
     pos += n;
 }
 
-// subset results for packing: up to 3 subsets
-uvec4 fQ[6];       // s0e0 s0e1 s1e0 s1e1 s2e0 s2e1
-uint  fP[6];
-uvec2 fIdx;
-
-void takeSubset(uint s, uint mask, uint anchor, uint idxBits)
+// one subset ready for packing: endpoints swapped and indices inverted when the anchor's top
+// index bit is set (it is implied 0)
+uint kQ0, kQ1, kP0, kP1; uvec2 kIdx;
+void takeJob(uint ji, uint mask, uint anchor, uint ib)
 {
-    uvec4 q0 = rQ0, q1 = rQ1; uint p0 = rP0, p1 = rP1;
-    uint top = 1u << (idxBits - 1u), maxI = (1u << idxBits) - 1u;
-    bool flip = (gi(rIdx, anchor) & top) != 0u;   // the anchor's top index bit is implied 0
-    if (flip) { uvec4 t = q0; q0 = q1; q1 = t; uint tp = p0; p0 = p1; p1 = tp; }
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) if (((mask >> i) & 1u) != 0u) si(fIdx, i, flip ? maxI - gi(rIdx, i) : gi(rIdx, i));
-    fQ[2u * s] = q0; fQ[2u * s + 1u] = q1; fP[2u * s] = p0; fP[2u * s + 1u] = p1;
+    uint q0 = sJQ0[ji], q1 = sJQ1[ji], p = sJP[ji];
+    uvec2 idx = sJIdx[ji];
+    uint p0 = p & 1u, p1 = p >> 1u;
+    uint top = 1u << (ib - 1u), maxI = (1u << ib) - 1u;
+    if ((gi(idx, anchor) & top) != 0u) {
+        uint t = q0; q0 = q1; q1 = t; t = p0; p0 = p1; p1 = t;
+        for (uint i = 0u; i < 16u; ++i) if (((mask >> i) & 1u) != 0u) si(idx, i, maxI - gi(idx, i));
+    }
+    kQ0 = q0; kQ1 = q1; kP0 = p0; kP1 = p1;
+    for (uint i = 0u; i < 16u; ++i) if (((mask >> i) & 1u) != 0u) si(kIdx, i, gi(idx, i));
 }
 
-// the two best candidates while choosing
-uint cErr[2], cMode[2], cPart[2], cRot[2];
-void offer(uint e, uint mode, uint part, uint rot)
+uvec4 packBlock(uint jb, uint first)
 {
-    if (e >= cErr[1]) return;
-    if (e < cErr[0]) {
-        cErr[1] = cErr[0]; cMode[1] = cMode[0]; cPart[1] = cPart[0]; cRot[1] = cRot[0];
-        cErr[0] = e; cMode[0] = mode; cPart[0] = part; cRot[0] = rot;
-    } else { cErr[1] = e; cMode[1] = mode; cPart[1] = part; cRot[1] = rot; }
-}
-
-// fit a candidate fully; fills fQ/fP/fIdx (and sQ/sIdx for mode 5); returns its error
-uint finish(uint mode, uint part, uint rot, bool opaque, uint fit, uint nudges)
-{
-    if (mode == 6u) {
-        fitSubset(0xFFFFu, EP_M6, 4u, opaque, fit, nudges);
-        uint e = rErr;
-        takeSubset(0u, 0xFFFFu, 0u, 4u);
-        return e;
-    }
-    if (mode == 5u) {
-        rotate(rot);
-        fitSubset(0xFFFFu, EP_M5, 2u, true, fit, nudges);
-        uint e = rErr;
-        takeSubset(0u, 0xFFFFu, 0u, 2u);
-        fitScalar(8u, 2u, nudges);
-        rotate(rot);
-        if ((gi(sIdx, 0u) & 2u) != 0u) { uint t = sQ0; sQ0 = sQ1; sQ1 = t; [[unroll]] for (uint i = 0u; i < 16u; ++i) si(sIdx, i, 3u - gi(sIdx, i)); }
-        return e + gScalarW * sErr;
-    }
-    if (mode == 4u) {   // rot: rotation | index selection << 2
-        uint r = rot & 3u, sel = rot >> 2u, cb = sel == 0u ? 2u : 3u, ab = sel == 0u ? 3u : 2u;
-        rotate(r);
-        fitSubset(0xFFFFu, EP_M4, cb, true, fit, nudges);
-        uint e = rErr;
-        takeSubset(0u, 0xFFFFu, 0u, cb);
-        fitScalar(6u, ab, nudges);
-        rotate(r);
-        uint top = 1u << (ab - 1u), maxI = (1u << ab) - 1u;
-        if ((gi(sIdx, 0u) & top) != 0u) { uint t = sQ0; sQ0 = sQ1; sQ1 = t; [[unroll]] for (uint i = 0u; i < 16u; ++i) si(sIdx, i, maxI - gi(sIdx, i)); }
-        return e + gScalarW * sErr;
-    }
-    if (mode == 0u) {
-        uint e = 0u;
-        for (uint s = 0u; s < 3u; ++s) {
-            uint m = mask3(part, s);
-            fitSubset(m, EP_M0, 3u, false, fit, nudges);
-            e += rErr;
-            takeSubset(s, m, s == 0u ? 0u : (s == 1u ? kAnchor3a[part] : kAnchor3b[part]), 3u);
-        }
-        return e;
-    }
-    uint k = mode == 1u ? EP_M1 : (mode == 3u ? EP_M3 : EP_M7);
-    uint ib = mode == 1u ? 3u : 2u;
-    uint m1 = kPart2[part], m0 = ~m1 & 0xFFFFu;
-    fitSubset(m0, k, ib, false, fit, nudges);
-    uint e = rErr;
-    takeSubset(0u, m0, 0u, ib);
-    fitSubset(m1, k, ib, false, fit, nudges);
-    takeSubset(1u, m1, kAnchor2[part], ib);
-    return e + rErr;
-}
-
-uvec4 pack(uint mode, uint part, uint rot)
-{
+    uint d = sJob[first];
+    uint mode = jMode(d), part = jPart(d), rot = jRot(d), sel = jSel(d);
     uvec4 b = uvec4(0u);
     uint pos = 0u;
+    kIdx = uvec2(0u);
     if (mode == 6u) {
+        takeJob(first, 0xFFFFu, 0u, 4u);
         put(b, pos, 1u << 6u, 7u);
-        for (uint c = 0u; c < 4u; ++c) { put(b, pos, fQ[0][c], 7u); put(b, pos, fQ[1][c], 7u); }
-        put(b, pos, fP[0], 1u); put(b, pos, fP[1], 1u);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(fIdx, i), i == 0u ? 3u : 4u);
-    } else if (mode == 5u) {
-        put(b, pos, 1u << 5u, 6u);
-        put(b, pos, rot, 2u);
-        for (uint c = 0u; c < 3u; ++c) { put(b, pos, fQ[0][c], 7u); put(b, pos, fQ[1][c], 7u); }
-        put(b, pos, sQ0, 8u); put(b, pos, sQ1, 8u);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(fIdx, i), i == 0u ? 1u : 2u);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(sIdx, i), i == 0u ? 1u : 2u);
-    } else if (mode == 4u) {
-        uint r = rot & 3u, sel = rot >> 2u;
-        put(b, pos, 1u << 4u, 5u);
-        put(b, pos, r, 2u);
-        put(b, pos, sel, 1u);
-        for (uint c = 0u; c < 3u; ++c) { put(b, pos, fQ[0][c], 5u); put(b, pos, fQ[1][c], 5u); }
-        put(b, pos, sQ0, 6u); put(b, pos, sQ1, 6u);
-        // the 2-bit index set first, then the 3-bit set (colour gets the 2-bit set unless sel = 1)
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, sel == 0u ? gi(fIdx, i) : gi(sIdx, i), i == 0u ? 1u : 2u);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, sel == 0u ? gi(sIdx, i) : gi(fIdx, i), i == 0u ? 2u : 3u);
+        for (uint c = 0u; c < 4u; ++c) { put(b, pos, gq(kQ0, c), 7u); put(b, pos, gq(kQ1, c), 7u); }
+        put(b, pos, kP0, 1u); put(b, pos, kP1, 1u);
+        for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(kIdx, i), i == 0u ? 3u : 4u);
+    } else if (mode == 5u || mode == 4u) {
+        bool m5 = mode == 5u;
+        uint cib = (m5 || sel == 0u) ? 2u : 3u, sib = (m5 || sel == 1u) ? 2u : 3u;
+        takeJob(first + 1u, 0xFFFFu, 0u, sib);
+        uint s0 = gq(kQ0, 3u), s1 = gq(kQ1, 3u); uvec2 sIdx = kIdx;
+        kIdx = uvec2(0u);
+        takeJob(first, 0xFFFFu, 0u, cib);
+        uint cb = m5 ? 7u : 5u, sb = m5 ? 8u : 6u;
+        if (m5) { put(b, pos, 1u << 5u, 6u); put(b, pos, rot, 2u); }
+        else    { put(b, pos, 1u << 4u, 5u); put(b, pos, rot, 2u); put(b, pos, sel, 1u); }
+        for (uint c = 0u; c < 3u; ++c) { put(b, pos, gq(kQ0, c), cb); put(b, pos, gq(kQ1, c), cb); }
+        put(b, pos, s0, sb); put(b, pos, s1, sb);
+        if (m5) {
+            for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(kIdx, i), i == 0u ? 1u : 2u);
+            for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(sIdx, i), i == 0u ? 1u : 2u);
+        } else {
+            // the 2-bit index set first, then the 3-bit set (colour gets the 2-bit set unless sel = 1)
+            for (uint i = 0u; i < 16u; ++i) put(b, pos, sel == 0u ? gi(kIdx, i) : gi(sIdx, i), i == 0u ? 1u : 2u);
+            for (uint i = 0u; i < 16u; ++i) put(b, pos, sel == 0u ? gi(sIdx, i) : gi(kIdx, i), i == 0u ? 2u : 3u);
+        }
     } else if (mode == 0u) {
         uint a1 = kAnchor3a[part], a2 = kAnchor3b[part];
+        takeJob(first, mask3(part, 0u), 0u, 3u);
+        uint qa0 = kQ0, qa1 = kQ1, pa0 = kP0, pa1 = kP1;
+        takeJob(first + 1u, mask3(part, 1u), a1, 3u);
+        uint qb0 = kQ0, qb1 = kQ1, pb0 = kP0, pb1 = kP1;
+        takeJob(first + 2u, mask3(part, 2u), a2, 3u);
         put(b, pos, 1u, 1u);
         put(b, pos, part, 4u);
-        for (uint c = 0u; c < 3u; ++c) for (uint e = 0u; e < 6u; ++e) put(b, pos, fQ[e][c], 4u);
-        for (uint e = 0u; e < 6u; ++e) put(b, pos, fP[e], 1u);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(fIdx, i), (i == 0u || i == a1 || i == a2) ? 2u : 3u);
+        for (uint c = 0u; c < 3u; ++c) {
+            put(b, pos, gq(qa0, c), 4u); put(b, pos, gq(qa1, c), 4u); put(b, pos, gq(qb0, c), 4u);
+            put(b, pos, gq(qb1, c), 4u); put(b, pos, gq(kQ0, c), 4u); put(b, pos, gq(kQ1, c), 4u);
+        }
+        put(b, pos, pa0, 1u); put(b, pos, pa1, 1u); put(b, pos, pb0, 1u); put(b, pos, pb1, 1u);
+        put(b, pos, kP0, 1u); put(b, pos, kP1, 1u);
+        for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(kIdx, i), (i == 0u || i == a1 || i == a2) ? 2u : 3u);
     } else {   // modes 1, 3, 7
-        uint k = mode == 1u ? EP_M1 : (mode == 3u ? EP_M3 : EP_M7);
-        uint ib = mode == 1u ? 3u : 2u, eb = epBits(k), nch = mode == 7u ? 4u : 3u;
+        uint ib = mode == 1u ? 3u : 2u, eb = mode == 1u ? 6u : (mode == 3u ? 7u : 5u), nch = mode == 7u ? 4u : 3u;
         uint anchor = kAnchor2[part];
+        takeJob(first, ~kPart2[part] & 0xFFFFu, 0u, ib);
+        uint a0 = kQ0, a1 = kQ1, ap0 = kP0, ap1 = kP1;
+        takeJob(first + 1u, kPart2[part], anchor, ib);
         put(b, pos, 1u << mode, mode + 1u);
         put(b, pos, part, 6u);
-        for (uint c = 0u; c < nch; ++c) for (uint e = 0u; e < 4u; ++e) put(b, pos, fQ[e][c], eb);
-        if (mode == 1u) { put(b, pos, fP[0], 1u); put(b, pos, fP[2], 1u); }
-        else for (uint e = 0u; e < 4u; ++e) put(b, pos, fP[e], 1u);
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(fIdx, i), (i == 0u || i == anchor) ? ib - 1u : ib);
+        for (uint c = 0u; c < nch; ++c) {
+            put(b, pos, gq(a0, c), eb); put(b, pos, gq(a1, c), eb);
+            put(b, pos, gq(kQ0, c), eb); put(b, pos, gq(kQ1, c), eb);
+        }
+        if (mode == 1u) { put(b, pos, ap0, 1u); put(b, pos, kP0, 1u); }
+        else { put(b, pos, ap0, 1u); put(b, pos, ap1, 1u); put(b, pos, kP0, 1u); put(b, pos, kP1, 1u); }
+        for (uint i = 0u; i < 16u; ++i) put(b, pos, gi(kIdx, i), (i == 0u || i == anchor) ? ib - 1u : ib);
     }
     return b;
 }
 
+#ifdef PP_DEBUG
+bool want(uint mode) { return pc.forceMode == 0u || pc.forceMode - 1u == mode; }
+#else
+bool want(uint mode) { return true; }
+#endif
+
+// ---------------------------------------------------------------------------------------------
+
 void main()
 {
-    uint block = pc.startBlock + gl_GlobalInvocationID.x;
-    if (block >= pc.numBlocks) return;
-    uint by = block / pc.blocksX, bx = block - by * pc.blocksX;
-    bool opaque = true;
-    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-        uint v = px[(by * 4u + (i >> 2u)) * pc.width + bx * 4u + (i & 3u)];
-        P[i] = ivec4(int(v & 255u), int((v >> 8u) & 255u), int((v >> 16u) & 255u), int(v >> 24u));
-        if (P[i].w != 255) opaque = false;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint jb = gl_LocalInvocationID.x >> 4u;           // block within the workgroup
+    uint block = pc.startBlock + gl_WorkGroupID.x * BPG + jb;
+    bool valid = block < pc.numBlocks;
+    uint blk = min(block, pc.numBlocks - 1u);
+    uint by = blk / pc.blocksX, bx = blk - by * pc.blocksX;
+    uint base = jb * 16u, jbase = jb * MAXJ, tbase = jb * 16u;
+    uint parts = clamp(pc.parts, 1u, 8u), parts3 = min(pc.parts3, 4u);
+    uint iters = clamp(pc.iters & 15u, 1u, 4u), nudges = min(pc.nudges, 8u);
+    gFastP = (pc.iters & 16u) != 0u;
+
+    // ---- 1. load; estimate partitions
+    uint v = px[(by * 4u + (lane >> 2u)) * pc.width + bx * 4u + (lane & 3u)];
+    sPx[base + lane] = v;
+    sPxF[base + lane] = vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u));
+    barrier();
+    bool opaque = true, blockFlat = true;
+    for (uint i = 0u; i < 16u; ++i) {
+        if ((sPx[base + i] >> 24u) != 255u) opaque = false;
+        if (sPx[base + i] != sPx[base]) blockFlat = false;
     }
-    uint iters = pc.iterations;
-    gW = uvec4(1u, 1u, 1u, opaque ? 1u : ALPHA_WEIGHT);
+    // a block of one colour: modes 6 and 5 hold any colour exactly or within one step; the
+    // partitioned modes cannot do better, so they are skipped (and so are the estimates)
 
-    // ---- 1. choose: keep the two best candidates
-    cErr[0] = cErr[1] = 0xFFFFFFFFu;
-    fitSubset(0xFFFFu, EP_M6, 4u, opaque, iters, 0u);
-    offer(rErr, 6u, 0u, 0u);
+    vec4 on = opaque ? vec4(1.0, 1.0, 1.0, 0.0) : vec4(1.0);
+    sums(base, 0xFFFFu, on);
+    float tN = gN; vec4 tS = gS; Sym tQ = gQ;
+    {   // the block's principal axis (every lane computes the same); each lane projects its pixel
+        Sym sc = tQ; vec4 m = tS / 16.0;
+        sc.d -= tS * m; sc.a -= tS.x * m.yzw; sc.b -= vec3(tS.y * m.z, tS.y * m.w, tS.z * m.w);
+        vec4 axis = symStart(sc);
+        for (int it = 0; it < 4; ++it) { vec4 v = symMul(sc, axis); float l = length(v); if (l < 1e-6) break; axis = v / l; }
+        axis = dot(axis, axis) > 1e-12 ? normalize(axis) : vec4(0.0);
+        sT[base + lane] = dot(pixelRot(sPxF[base + lane], 0u) * on - m, axis);
+    }
+    barrier();
+    for (uint t = 0u; t < 4u && !blockFlat; ++t) {
+        uint p = lane + 16u * t;
+        // modes 1 (3-bit indices) / 7 (2-bit) and 3 (2-bit)
+        float e2, e3;
+        estimatePart(base, kPart2[p], on, tN, tS, tQ, opaque, e2, e3);
+        sEst[jb * 64u + p] = e3;
+        sEstB[jb * 64u + p] = e2;
+    }
+    if (opaque && parts3 > 0u && !blockFlat) {
+        uint ma = mask3(lane, 1u), mb = mask3(lane, 2u);
+        sums(base, ma, on);
+        float e = residualOf(gN, gS, gQ);
+        tN -= gN; tS -= gS; tQ = symSub(tQ, gQ);   // total minus subset 1
+        sums(base, mb, on);
+        e += residualOf(gN, gS, gQ) + residualOf(tN - gN, tS - gS, symSub(tQ, gQ));
+        e += quantErr(base, ma, 7.0) + quantErr(base, mb, 7.0) + quantErr(base, ~(ma | mb) & 0xFFFFu, 7.0);
+        sEst3[jb * 16u + lane] = e;
+    }
+    barrier();
 
-    if (cErr[0] > 0u)
-        for (uint r = 0u; r < 4u; ++r) {
-            rotate(r);
-            fitSubset(0xFFFFu, EP_M5, 2u, true, iters, 0u);
-            uint e = rErr;
-            fitScalar(8u, 2u, 0u);
-            rotate(r);
-            offer(e + gScalarW * sErr, 5u, 0u, r);
+    // ---- 2. lane 0 lists the jobs (each candidate's jobs are consecutive)
+    if (lane == 0u) {
+        uint n = 0u, cand = 0u;
+        if (want(6u)) sJob[jbase + n++] = jobDesc(6u, 0u, 0u, 0u, 0u, cand++);
+        if (want(5u)) for (uint r = 0u; r < (blockFlat ? 1u : 4u); ++r) {
+            sJob[jbase + n++] = jobDesc(5u, 0u, r, 0u, 0u, cand);
+            sJob[jbase + n++] = jobDesc(5u, 1u, r, 0u, 0u, cand++);
         }
-
-    // mode 4 (blocks with alpha): 5-bit colour + 6-bit scalar, one of them with 3-bit indices
-    if (cErr[0] > 0u && !opaque)
-        for (uint r = 0u; r < 4u; ++r)
-            for (uint sel = 0u; sel < 2u; ++sel) {
-                rotate(r);
-                fitSubset(0xFFFFu, EP_M4, sel == 0u ? 2u : 3u, true, iters, 0u);
-                uint e = rErr;
-                fitScalar(6u, sel == 0u ? 3u : 2u, 0u);
-                rotate(r);
-                offer(e + gScalarW * sErr, 4u, 0u, r | (sel << 2u));
+        if (!opaque && want(4u) && !blockFlat)
+            for (uint r = 0u; r < 4u; ++r)
+                for (uint s = 0u; s < 2u; ++s) {
+                    sJob[jbase + n++] = jobDesc(4u, 0u, r, s, 0u, cand);
+                    sJob[jbase + n++] = jobDesc(4u, 1u, r, s, 0u, cand++);
+                }
+        for (uint t = 0u; t < (blockFlat ? 0u : parts); ++t) {
+            uint part = 0u, partB = 0u; float lowest = 3.4e38, lowestB = 3.4e38;
+            for (uint p = 0u; p < 64u; ++p) {
+                if (sEst[jb * 64u + p] < lowest) { lowest = sEst[jb * 64u + p]; part = p; }
+                if (sEstB[jb * 64u + p] < lowestB) { lowestB = sEstB[jb * 64u + p]; partB = p; }
             }
-
-    if (cErr[0] > 0u) {
-        float est[64];
-        sums(0xFFFFu, !opaque);
-        float tN = gN; vec4 tS = gS; mat4 tQ = gQ;
-        for (uint p = 0u; p < 64u; ++p) {
-            sums(kPart2[p], !opaque);
-            est[p] = residualOf(gN, gS, gQ, !opaque) + residualOf(tN - gN, tS - gS, tQ - gQ, !opaque);
-        }
-        for (uint t = 0u; t < clamp(pc.partitions, 1u, 64u); ++t) {
-            uint part = 0u; float lowest = 3.4e38;
-            for (uint p = 0u; p < 64u; ++p) if (est[p] < lowest) { lowest = est[p]; part = p; }
-            est[part] = 3.4e38;
-            for (uint pass = 0u; pass < (opaque ? 2u : 1u); ++pass) {
-                uint mode = opaque ? (pass == 0u ? 1u : 3u) : 7u;
-                uint k = mode == 1u ? EP_M1 : (mode == 3u ? EP_M3 : EP_M7);
-                uint ib = mode == 1u ? 3u : 2u;
-                fitSubset(kPart2[part], k, ib, false, iters, 0u);
-                uint e = rErr;
-                if (e >= cErr[1]) continue;
-                fitSubset(~kPart2[part] & 0xFFFFu, k, ib, false, iters, 0u);
-                offer(e + rErr, mode, part, 0u);
+            sEst[jb * 64u + part] = 3.5e38; sEstB[jb * 64u + partB] = 3.5e38;
+            if (opaque) {
+                if (want(1u)) {
+                    sJob[jbase + n++] = jobDesc(1u, 0u, 0u, 0u, part, cand);
+                    sJob[jbase + n++] = jobDesc(1u, 1u, 0u, 0u, part, cand++);
+                }
+                if (want(3u)) {
+                    sJob[jbase + n++] = jobDesc(3u, 0u, 0u, 0u, partB, cand);
+                    sJob[jbase + n++] = jobDesc(3u, 1u, 0u, 0u, partB, cand++);
+                }
+            } else if (want(7u)) {
+                sJob[jbase + n++] = jobDesc(7u, 0u, 0u, 0u, part, cand);
+                sJob[jbase + n++] = jobDesc(7u, 1u, 0u, 0u, part, cand++);
             }
         }
+        if (opaque && want(0u) && !blockFlat)
+            for (uint t = 0u; t < parts3; ++t) {
+                uint part = 0u; float lowest = 3.4e38;
+                for (uint p = 0u; p < 16u; ++p) if (sEst3[jb * 16u + p] < lowest) { lowest = sEst3[jb * 16u + p]; part = p; }
+                sEst3[jb * 16u + part] = 3.5e38;
+                for (uint s = 0u; s < 3u; ++s) sJob[jbase + n++] = jobDesc(0u, s, 0u, 0u, part, cand);
+                cand++;
+            }
+        if (n == 0u) sJob[jbase + n++] = jobDesc(6u, 0u, 0u, 0u, 0u, cand++);   // (test bench filters only)
+        sNJob[jb] = n;
     }
+    barrier();
 
-    if (cErr[0] > 0u && opaque && pc.partitions3 > 0u) {
-        float est3[16];
-        for (uint p = 0u; p < 16u; ++p) est3[p] = residual(mask3(p, 0u), false) + residual(mask3(p, 1u), false) + residual(mask3(p, 2u), false);
-        for (uint t = 0u; t < min(pc.partitions3, 16u); ++t) {
-            uint part = 0u; float lowest = 3.4e38;
-            for (uint p = 0u; p < 16u; ++p) if (est3[p] < lowest) { lowest = est3[p]; part = p; }
-            est3[part] = 3.4e38;
-            uint e = 0u;
-            for (uint s = 0u; s < 3u && e < cErr[1]; ++s) { fitSubset(mask3(part, s), EP_M0, 3u, false, iters, 0u); e += rErr; }
-            offer(e, 0u, part, 0u);
+    // ---- 3. fit the jobs
+    uint nj = sNJob[jb];
+    for (uint ji = lane; ji < nj; ji += 16u) {
+        JP j = jobParams(sJob[jbase + ji], opaque);
+        fitJob(base, j, iters);
+        sJErr[jbase + ji] = rErr; sJQ0[jbase + ji] = rQ0; sJQ1[jbase + ji] = rQ1;
+        sJP[jbase + ji] = rP; sJIdx[jbase + ji] = rIdx;
+    }
+    barrier();
+
+    // ---- 4. lane 0 picks the best candidate
+    if (lane == 0u) {
+        uint bestErr = 0xFFFFFFFFu, bestFirst = 0u, bestCount = 1u;
+        uint i = 0u;
+        while (i < nj) {
+            uint c = jCand(sJob[jbase + i]), first = i, e = 0u;
+            while (i < nj && jCand(sJob[jbase + i]) == c) { e += sJErr[jbase + i]; ++i; }
+            if (e < bestErr) { bestErr = e; bestFirst = first; bestCount = i - first; }
+        }
+        sWin[jb * 2u] = bestFirst; sWin[jb * 2u + 1u] = bestCount;
+        sGo[jb * 3u] = 1u; sGo[jb * 3u + 1u] = 1u; sGo[jb * 3u + 2u] = 1u;
+    }
+    barrier();
+
+    // ---- 5. improve the winner: one +-1 step / p-bit flip per lane, keep the best, repeat
+    uint wFirst = sWin[jb * 2u], wCount = sWin[jb * 2u + 1u];
+    for (uint s = 0u; s < 3u; ++s) {
+        bool doIt = s < wCount;
+        uint ji = jbase + wFirst + min(s, wCount - 1u);
+        JP j = jobParams(sJob[ji], opaque);
+        for (uint round = 0u; round < nudges; ++round) {
+            uint curErr = sJErr[ji], cq0 = sJQ0[ji], cq1 = sJQ1[ji], cp = sJP[ji];
+            uint bErr = 0xFFFFFFFFu, bq0 = cq0, bq1 = cq1, bp = cp; uvec2 bIdx = uvec2(0u);
+            // a round after one that found nothing would start from the same codes and find
+            // nothing again: skip its work (the barriers stay, so control flow stays uniform)
+            if (doIt && curErr > 0u && sGo[jb * 3u + s] != 0u) {
+                // lane = endpoint (bit 3), channel (bits 1-2), direction (bit 0); in formats without
+                // alpha the alpha lanes flip p-bits instead (lane 6: p0, lane 7: p1)
+                uint t = lane, q0 = cq0, q1 = cq1, p = cp;
+                uint ep = t >> 3u, c = (t >> 1u) & 3u;
+                bool ok;
+                if (c == 3u && j.cw.w == 0u && (j.force & 8u) == 0u) {
+                    ok = j.pmode != 0u && !j.pForce && (t == 6u || (t == 7u && j.pmode == 2u));
+                    p ^= j.pmode == 1u ? 3u : (t == 6u ? 1u : 2u);
+                } else {
+                    int dlt = (t & 1u) != 0u ? 1 : -1;
+                    int q = int(gq(ep == 0u ? q0 : q1, c)) + dlt;
+                    ok = comp(j.cw, c) != 0u && q >= 0 && q <= int(maxCode(j));
+                    if (ok) { if (ep == 0u) q0 = sq(q0, c, uint(q)); else q1 = sq(q1, c, uint(q)); }
+                }
+                if (ok) {
+                    uvec2 idx = uvec2(0u);
+                    uint err = assign(base, j, reconEP(q0, p & 1u, j), reconEP(q1, p >> 1u, j), idx);
+                    if (err < bErr) { bErr = err; bq0 = q0; bq1 = q1; bp = p; bIdx = idx; }
+                }
+            }
+            sTErr[tbase + lane] = bErr; sTQ0[tbase + lane] = bq0; sTQ1[tbase + lane] = bq1;
+            sTP[tbase + lane] = bp; sTIdx[tbase + lane] = bIdx;
+            barrier();
+            if (lane == 0u && doIt) {
+                uint bl = 0u;
+                for (uint l = 1u; l < 16u; ++l) if (sTErr[tbase + l] < sTErr[tbase + bl]) bl = l;
+                bool improved = sTErr[tbase + bl] < curErr;
+                if (improved) {
+                    sJErr[ji] = sTErr[tbase + bl]; sJQ0[ji] = sTQ0[tbase + bl]; sJQ1[ji] = sTQ1[tbase + bl];
+                    sJP[ji] = sTP[tbase + bl]; sJIdx[ji] = sTIdx[tbase + bl];
+                }
+                sGo[jb * 3u + s] = improved ? 1u : 0u;
+            }
+            barrier();
         }
     }
 
-    // ---- 2. finish both candidates (more refinement, +-1 code search) and pack the better one
-    uint fit = iters + 1u;
-    uint e0 = finish(cMode[0], cPart[0], cRot[0], opaque, fit, pc.nudges);
-    uvec4 b = pack(cMode[0], cPart[0], cRot[0]);
-    if (e0 > 0u && cErr[1] != 0xFFFFFFFFu) {
-        uint e1 = finish(cMode[1], cPart[1], cRot[1], opaque, fit, pc.nudges);
-        if (e1 < e0) b = pack(cMode[1], cPart[1], cRot[1]);
+    // ---- 6. pack
+    if (lane == 0u && valid) {
+        blocks[block] = packBlock(jb, jbase + wFirst);
+#ifdef PP_DEBUG
+        uint e = 0u;
+        for (uint s = 0u; s < wCount; ++s) e += sJErr[jbase + wFirst + s];
+        dbg[block] = e;
+#endif
     }
-    blocks[block] = b;
 }

@@ -249,12 +249,18 @@ private:
 		std::vector<uint8_t>& outputBuffer) override
 	{
 		outputBuffer.resize(size());
-		// 1.2.0: the GPU encoder, for the Fast setting (the default) only: it is more accurate than the
-		// CPU's Fast on every test clip, but not more accurate than Normal / High
-		if (quality_ == kSquishEncoderFastQuality && gpubc7::mode() != gpubc7::Mode::Off) {
+		// GPU encoder, for the Fast setting (the default) only: more accurate than the CPU's Fast on
+		// every test picture. GPU and CPU work side by side: a frame goes to the GPU when it has room
+		// (up to 3 frames), otherwise it is encoded on the CPU like any other frame, so the GPU only
+		// ever adds speed. PPHAP_GPU_ONLY=1 (tests): every frame waits for the GPU instead.
+		if (quality_ == kSquishEncoderFastQuality && gpubc7::mode() != gpubc7::Mode::Off && useGpu()) {
 			const uint8_t* padded = paddedFrame(in_rgba);
-			if (useGpu(padded) && gpubc7::encode(padded, blocksWide() * 4, blocksHigh() * 4, outputBuffer.data()))
+			static const bool gpuOnly = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
+			const int pw = blocksWide() * 4, ph = blocksHigh() * 4;
+			if (gpuOnly ? gpubc7::encode(padded, pw, ph, outputBuffer.data())
+			            : gpubc7::tryEncode(padded, pw, ph, outputBuffer.data())) {
 				return;
+			}
 		}
 		encodeCpu(in_rgba, outputBuffer.data());
 	}
@@ -277,10 +283,12 @@ private:
 	}
 
 	// Auto: before the first frame, time the GPU against an estimate of the CPU (one band on one
-	// thread, scaled to the frame and the cores) and keep the faster one for the rest of the session.
-	// Both are timed on the same built-in test picture (gradients + noise), not on the first frame,
-	// which is often black and far quicker on the CPU than typical frames. On: always the GPU.
-	bool useGpu(const uint8_t* /*padded*/)
+	// thread, scaled to the frame and the cores), both on the same built-in test picture (gradients +
+	// noise; the first frame is often black and far quicker on the CPU than typical frames). The GPU
+	// joins in when it takes less than 3x as long per frame as the CPU: then it adds speed without
+	// holding up the frames written in order behind its own (at least 4 frames are in flight).
+	// On: the GPU always joins in.
+	bool useGpu()
 	{
 		if (!gpubc7::available()) {
 			static std::once_flag noted;
@@ -320,9 +328,9 @@ private:
 			// only chosen when it is clearly faster
 			const double cores = std::max(1.0, 0.6 * double(std::max(1u, std::thread::hardware_concurrency())));
 			const double cpuMs = bandMs * double(bh) / double(rows) / cores;
-			gpuFaster = ok && gpuMs < cpuMs;
+			gpuFaster = ok && gpuMs < 3 * cpuMs;
 			fprintf(stderr, "pphap: Hap R encoder: %s - GPU %s %.1f ms/frame, CPU about %.1f ms/frame\n",
-			        gpuFaster ? "GPU" : "CPU", gpubc7::description().c_str(), gpuMs, cpuMs);
+			        gpuFaster ? "CPU + GPU together" : "CPU only", gpubc7::description().c_str(), gpuMs, cpuMs);
 		});
 		return gpuFaster;
 	}

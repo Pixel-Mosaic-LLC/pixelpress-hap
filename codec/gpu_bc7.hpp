@@ -1,31 +1,50 @@
 #pragma once
 
-// GPU BC7 encoder for Hap R (1.2.0).
+// GPU BC7 encoder for Hap R (1.2.0; shader rewritten after 1.3.4).
 //
-// Microsoft's DirectXTex BC7 compute shaders (MIT; codec/shaders/bc7_vk.hlsl), compiled to SPIR-V
+// A BC7 compute shader written for PixelPress (codec/shaders/bc7_encode.comp), compiled to SPIR-V
 // and run through Vulkan. Vulkan is loaded at run time from the graphics driver (vulkan-1.dll on
 // Windows, libvulkan.so.1 on Linux, libvulkan.1.dylib on a Mac with MoltenVK), so nothing new has
 // to be installed and a machine without a usable GPU simply keeps the CPU encoder (bc7e).
 //
-// The encoder searches every BC7 mode the CPU "fast" setting searches and more (all 64 partitions
-// of the 2-subset modes; the 3-subset modes too in GpuQuality::Thorough), so its output is not
-// bit-identical to the CPU's but it is at least as accurate: see doc/gpu-encoding.md.
+// 16 shader invocations share each 4x4 block: they estimate partitions, fit candidate modes and
+// refine the winner together. Its output is not bit-identical to the CPU's; on the test pictures it
+// is more accurate than the CPU's Fast setting. PPHAP_GPU_DEVICE=<part of the name> picks a GPU.
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace gpubc7 {
 
 enum class Mode {
     Off,     // never use the GPU (the default for the Adobe plugin)
-    Auto,    // use a hardware GPU if there is one, else the CPU (pphap / PixelPress default)
-    On,      // like Auto, but say so loudly if no GPU could be used
+    Auto,    // GPU and CPU together when a test before the first frame shows the GPU adds speed
+    On,      // GPU and CPU together without that test; says so if no GPU could be used
     Force,   // also accept software Vulkan devices (llvmpipe/lavapipe): testing only
 };
 
 // set before the first encode; pphap calls this from -gpu / PPHAP_GPU
 void setMode(Mode mode);
 Mode mode();
+
+// Which GPUs to use, before the first encode: comma-separated names (any part of a GPU's name, any
+// case; every GPU that matches is used), "#N" (index in listGpus) or "all" (every usable GPU).
+// Empty (the default) = PPHAP_GPU_DEVICE if set, else the one GPU with the most video memory.
+void setDevices(const std::string& spec);
+
+struct GpuInfo {
+    int index = 0;            // as "#N" in setDevices
+    std::string name, kind;   // kind: discrete / integrated / virtual / software / other
+    uint64_t vramBytes = 0;
+    std::string vulkan;       // "1.3"
+    bool usable = false;      // fit for the encoder (problem says why not)
+    bool isDefault = false;   // the one used when no GPU is named
+    std::string problem;
+    int rank = 3, queue = -1; // (internal)
+};
+// every Vulkan device on this machine (problem = why the list is empty, if it is)
+std::vector<GpuInfo> listGpus(std::string* problem = nullptr);
 
 // true if a GPU encoder is ready (initialises Vulkan on the first call; thread safe)
 bool available();
@@ -38,6 +57,15 @@ std::string description();
 // does). Several threads may call this at once. Returns false on any GPU error; the caller then
 // encodes the frame on the CPU.
 bool encode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
+
+// Like encode(), but returns false at once when the GPU already has as many frames as it takes
+// (3): the caller then encodes this frame on the CPU, so GPU and CPU work side by side.
+bool tryEncode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
+
+// frames the GPU has encoded so far (for the summary at the end)
+long long framesEncoded();
+// with several GPUs: frames per GPU, e.g. "GPU 1: 40, GPU 2: 38" (in the order of the description); else ""
+std::string framesPerGpu();
 
 // 3-subset modes (BC7 modes 0 and 2): rarely chosen, about 2x the GPU time. Off by default.
 void setThorough(bool on);
