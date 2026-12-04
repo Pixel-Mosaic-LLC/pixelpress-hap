@@ -1,5 +1,34 @@
 # PixelPress HAP changelog
 
+## 1.4.1 — 2026-12-04 — GPU Hap R encoding (CPU + GPU together), still off by default
+(1.4.0 was a test build, not released: its 64 MB frame pipe made Hap Q ~9% slower than 1.3.4.)
+- **New BC7 compute shader** (`codec/shaders/bc7_encode.comp`). The 1.2.0 shader ran one block per
+  GPU thread and compiled to ~1 MB of GPU code using 252 of 256 registers plus slow scratch memory
+  (AMD's offline compiler, RDNA3), which is why it was ~10x slower than the CPU. Now 16 threads
+  share each block (partition estimates, candidate fits, the final +-1 refinement): ~86 KB of
+  code, ~110 registers, no scratch memory. Division-free index search, float pixel cache, p-bits
+  by estimate, and the refinement stops early once a round finds nothing better (same output).
+- **Better partition choice**: the estimate also counts rounding to the mode's index levels, so
+  blocks of greys get the 2-subset modes they need; **flat colours** that the endpoint codes can't
+  hold exactly are reached through an interpolated palette entry.
+- **CPU and GPU together**: with `-gpu on` (or `auto`), frames go to the GPU whenever it has a free
+  slot and to the CPU threads otherwise, so both are busy. Measured on a Threadripper Pro 7965WX +
+  RTX A4000 (4K Hap R Fast, steady rate): CPU only ~26.5 fps, GPU only ~27.5 fps, both ~46 fps.
+  Quality: GPU frames are slightly better than the CPU's Fast setting (49.97 vs 49.45 dB PSNR).
+- **Choice of GPU, and several GPUs**: by default the one GPU with the most video memory (an RTX
+  A4000 rather than a T400 next to it; decided from the driver's information only). `-gpu_device`
+  takes parts of names, `#N` or `all`; every GPU that matches is used and frames are spread over
+  them. `-list_gpus` prints the GPUs (tab-separated: index, name, MB, kind, usable, default, note)
+  for the PixelPress app. `PPHAP_GPU_DEVICE` still works. A GPU that fails is set aside and the
+  others (and the CPU) carry on.
+- **Windows: faster frame reading** from ffmpeg (8 MB pipe, 4 MB read buffer); output is byte-identical.
+  i7-13700K, 4K: Hap and Hap Alpha 25.6 -> 48.7 fps, Hap Q 26.7 -> 27.2 fps. On the 48-thread test
+  PC, CPU-only Hap R went from ~15 to ~24 fps (it was held back by the old pipe).
+- `PPHAP_CPU_REPORT=1` prints decode vs encode CPU time, start-up time and steady fps;
+  `PPHAP_MEM_BUDGET_MB` sets the memory for frames in flight (capped at a quarter of free RAM).
+- The GPU stays **off by default** (`-gpu off`); the Adobe plugins don't use it. Off = byte-identical
+  to 1.3.4.
+
 ## 1.3.4 — 2026-12-03
 - **Every chunk is stored as Snappy.** When Snappy can't shrink part of a frame (heavy grain,
   noise), Hap allows storing it uncompressed, and 1.3.3 and earlier did; some players (Smart

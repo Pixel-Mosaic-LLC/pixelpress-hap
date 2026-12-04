@@ -39,7 +39,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #define popen _popen
-#define pclose _pclose
+#undef pclose   // MinGW's stdio.h defines it
+#define pclose ppPclose   // closes pipes from openPipe() and openFramePipe() alike
 #else
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -155,6 +156,56 @@ std::string shellQuote(const std::string& s)
 #endif
 }
 
+#ifdef _WIN32
+// Pipes from openFramePipe(): the child process to wait for when the pipe is closed
+static std::mutex g_framePipesMutex;
+struct FramePipe { HANDLE process; HANDLE job; };
+static std::map<FILE*, FramePipe> g_framePipes;
+static double g_childCpuSeconds = 0;   // CPU time of the ffmpeg processes behind those pipes
+static bool g_childCpuPartial = false;  // job accounting unavailable: only cmd.exe's own time
+
+// CPU time of every process in a job (cmd.exe and the ffmpeg processes it starts). The job object
+// is only used for this accounting: it sets no limits and never stops anything.
+static double jobCpuSeconds(HANDLE job)
+{
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+    if (!job || !QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr)) return 0;
+    return double(info.TotalUserTime.QuadPart + info.TotalKernelTime.QuadPart) * 1e-7;
+}
+
+static double cpuSeconds(HANDLE process)
+{
+    FILETIME c, e, k, u;
+    if (!GetProcessTimes(process, &c, &e, &k, &u)) return 0;
+    auto sec = [](const FILETIME& f) { return double((uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime) * 1e-7; };
+    return sec(k) + sec(u);
+}
+
+int ppPclose(FILE* f)
+{
+    HANDLE proc = nullptr, job = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_framePipesMutex);
+        auto it = g_framePipes.find(f);
+        if (it != g_framePipes.end()) { proc = it->second.process; job = it->second.job; g_framePipes.erase(it); }
+    }
+    if (!proc) return _pclose(f);
+    fclose(f);
+    WaitForSingleObject(proc, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(proc, &code);
+    {
+        const double viaJob = jobCpuSeconds(job), own = cpuSeconds(proc);
+        std::lock_guard<std::mutex> lock(g_framePipesMutex);
+        if (viaJob > 0) g_childCpuSeconds += viaJob;
+        else { g_childCpuSeconds += own; g_childCpuPartial = true; }
+    }
+    if (job) CloseHandle(job);
+    CloseHandle(proc);
+    return int(code);
+}
+#endif
+
 FILE* openPipe(const std::string& cmd, const char* mode)
 {
 #ifdef _WIN32
@@ -163,6 +214,57 @@ FILE* openPipe(const std::string& cmd, const char* mode)
 #else
     // POSIX popen only accepts "r"/"w" (no "b"); pipes are binary anyway
     return popen(cmd.c_str(), mode[0] == 'w' ? "w" : "r");
+#endif
+}
+
+// The pipe that carries decoded frames from ffmpeg (33 MB per 4K frame). On Windows, _popen's pipe
+// buffer is tiny, so ffmpeg and pphap hand each frame over in small pieces and the reader topped out
+// around 500 MB/s (~15 fps at 4K, whatever the encoder). This pipe has an 8 MB buffer and a 4 MB
+// read buffer. Same command line and shell as _popen (cmd.exe /c); elsewhere it is openPipe().
+FILE* openFramePipe(const std::string& cmd)
+{
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    HANDLE rd = nullptr, wr = nullptr;
+    // 8 MB: measured best on a 13700K (kit 10c): Hap 25.6 -> 48.7 fps, Hap Q 26.7 -> 27.2 fps. A 64 MB pipe
+    // (1.4.0) gave Hap 42 fps but made Hap Q ~9% slower than 1.3.4's small pipe.
+    if (!CreatePipe(&rd, &wr, &sa, 8u << 20)) return openPipe(cmd, "rb");
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    wchar_t comspec[MAX_PATH] = L"";
+    if (!GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH)) wcscpy(comspec, L"cmd.exe");
+    std::wstring line = L"\"" + std::wstring(comspec) + L"\" /c " + widen("\"" + cmd + "\"");   // as _popen does
+    std::vector<wchar_t> buf(line.begin(), line.end());
+    buf.push_back(0);
+    PROCESS_INFORMATION pi{};
+    // started suspended so it joins the accounting job before it can start ffmpeg
+    const BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); return openPipe(cmd, "rb"); }
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) { CloseHandle(job); job = nullptr; }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    const int fd = _open_osfhandle(intptr_t(rd), _O_RDONLY | _O_BINARY);
+    FILE* f = fd >= 0 ? _fdopen(fd, "rb") : nullptr;
+    if (!f) {   // (only our own just-started child is stopped here)
+        if (fd >= 0) _close(fd); else CloseHandle(rd);
+        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); if (job) CloseHandle(job);
+        return nullptr;
+    }
+    setvbuf(f, nullptr, _IOFBF, 4u << 20);
+    std::lock_guard<std::mutex> lock(g_framePipesMutex);
+    g_framePipes[f] = FramePipe{ pi.hProcess, job };
+    return f;
+#else
+    return openPipe(cmd, "rb");
 #endif
 }
 
@@ -269,6 +371,7 @@ struct Options {
     std::string colorRange = "auto";      // override the source's range: tv | pc
     std::string engine = "accurate";      // accurate | legacy (1.0 texture encoders)
     std::string gpu;                      // 1.2.0: auto | on | off (Hap R, Fast); "" = PPHAP_GPU or auto
+    std::string gpuDevice;                // 1.4.0: names / #N / all; "" = PPHAP_GPU_DEVICE or the strongest GPU
     std::string compressor = "snappy";  // 1.2.2: snappy (standard Hap) | gdeflate (PixelPress players only)
     int gdLevel = 6;
     double noise = 0;                     // 1.3.0: anti-banding noise, percent of full range (0 = off)
@@ -315,9 +418,15 @@ void usage()
 "  -alpha 0|1           write 32-bit (alpha) header depth; default: on for alpha variants, off for Hap R\n"
 "  -threads N           encoder threads (default: all cores)\n"
 "  -engine E            accurate (default) | legacy: the pphap 1.0 texture encoders\n"
-"  -gpu off|auto|on     experimental Vulkan GPU encoder for Hap R at -quality fast. off (default):\n"
-"                       CPU only; auto: times GPU and CPU before the first frame and keeps the\n"
-"                       faster; on: always the GPU. Also: PPHAP_GPU=off|auto|on\n"
+"  -gpu off|auto|on     experimental Vulkan GPU encoder for Hap R at -quality fast, working side by\n"
+"                       side with the CPU (frames go to the GPU when it has room). off (default):\n"
+"                       CPU only; auto: the GPU joins in if a test before the first frame shows it\n"
+"                       adds speed; on: the GPU always joins in. Also: PPHAP_GPU=off|auto|on\n"
+"  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
+"                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
+"                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
+"  -list_gpus           list the Vulkan GPUs, one per line: index<TAB>name<TAB>video memory MB<TAB>\n"
+"                       kind<TAB>usable (yes/no)<TAB>default (yes/no)<TAB>note; then exit\n"
 "  -compressor snappy|gdeflate  second-stage compression. snappy (default): standard Hap, plays\n"
 "                       everywhere. gdeflate: ~15%% smaller files that the GPU can unpack, but NOT\n"
 "                       standard Hap - only PixelPress players (and pphap) can read them\n"
@@ -433,6 +542,22 @@ void normalizeFilterOptions(Options& o)
     o.vf = vf;
 }
 
+// -list_gpus: machine-readable (the PixelPress app reads it); 0 = listed (even if empty)
+int listGpus()
+{
+    std::string problem;
+    const std::vector<gpubc7::GpuInfo> gpus = gpubc7::listGpus(&problem);
+    for (const auto& g : gpus) {
+        std::string name = g.name;
+        for (char& c : name) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        printf("%d\t%s\t%llu\t%s\t%s\t%s\t%s\n", g.index, name.c_str(), (unsigned long long)(g.vramBytes >> 20),
+               g.kind.c_str(), g.usable ? "yes" : "no", g.isDefault ? "yes" : "no", g.problem.c_str());
+    }
+    if (gpus.empty()) fprintf(stderr, "pphap: no GPUs listed: %s\n", problem.empty() ? "none found" : problem.c_str());
+    fflush(stdout);
+    return 0;
+}
+
 Options parse(int argc, char** argv)
 {
     Options o;
@@ -447,6 +572,7 @@ Options parse(int argc, char** argv)
         std::string a = argv[i];
         if (a == "-h" || a == "-help" || a == "--help") { usage(); exit(0); }
         else if (a == "-version" || a == "--version") { printf("pphap %s\n", PPHAP_VERSION); exit(0); }
+        else if (a == "-list_gpus") { exit(listGpus()); }
         else if (a == "-i") { o.input = need(i); seenInput = true; }
         else if (a == "-f") { if (seenInput) fAfter = need(i); else o.inFormat = need(i); }
         else if (a == "-pix_fmt") { if (seenInput) pixAfter = need(i); else o.pixFmt = need(i); }
@@ -473,6 +599,7 @@ Options parse(int argc, char** argv)
         else if (a == "-threads") o.threads = atoi(need(i).c_str());
         else if (a == "-engine") o.engine = need(i);
         else if (a == "-gpu") o.gpu = need(i);
+        else if (a == "-gpu_device" || a == "-gpu_devices") o.gpuDevice = need(i);
         else if (a == "-compressor") o.compressor = need(i);
         else if (a == "-gdeflate_level") o.gdLevel = atoi(need(i).c_str());
         else if (a == "-noise") {
@@ -848,7 +975,7 @@ struct FfmpegSource : Source {
             }
         }
         cmd += " -f rawvideo -pix_fmt argb -";
-        pipe = openPipe(cmd, "rb");
+        pipe = openFramePipe(cmd);
         if (!pipe) die("could not run ffmpeg (" + ffmpeg + ")");
     }
     bool read(std::vector<uint8_t>& argb) override
@@ -1041,7 +1168,7 @@ struct HapRFilterSource : Source {
         if (o.maxFrames > 0) cmd += " -frames:v " + std::to_string(o.maxFrames);
         cmd += " -f rawvideo -pix_fmt rgba - | " + shellQuote(ffmpeg) + " -v error" + rawIn + " -vf " +
                shellQuote(o.vf + ",scale=flags=accurate_rnd+full_chroma_int+full_chroma_inp+neighbor") + " -f rawvideo -pix_fmt argb -";
-        pipe = openPipe(cmd, "rb");
+        pipe = openFramePipe(cmd);
         if (!pipe) die("could not run ffmpeg (" + ffmpeg + ")");
     }
     bool read(std::vector<uint8_t>& argb) override
@@ -1086,7 +1213,7 @@ struct AudioFeed {
         if (duration > 0) { char db[64]; snprintf(db, sizeof(db), "%.6f", duration); cmd += std::string(" -t ") + db; }
         cmd += " -ac " + std::to_string(channels) + " -ar " + std::to_string(sampleRate);
         cmd += bytes == 4 ? " -c:a pcm_s32le -f s32le -" : " -c:a pcm_s16le -f s16le -";
-        pipe = openPipe(cmd, "rb");
+        pipe = openFramePipe(cmd);
         return pipe != nullptr;
     }
     AudioDef def() const { return AudioDef{ channels, sampleRate, bytes, AudioEncoding_Signed_PCM }; }
@@ -1335,7 +1462,7 @@ int main(int argc, char** argv)
     setTextureEngine(o.engine == "legacy" ? TextureEngine::Legacy : TextureEngine::Accurate);
     {   // 1.2.0: GPU Hap R encoder
         std::string g = o.gpu;
-        // 1.2.1: off unless asked for - on test PCs (RTX 3080 / i7-13700K) the CPU was ~10x faster
+        // off unless asked for (1.4.1: -gpu on = CPU and GPU together; see CHANGELOG for speeds)
         if (g.empty()) { const char* e = getenv("PPHAP_GPU"); g = e && *e ? e : "off"; }
         gpubc7::Mode m = gpubc7::Mode::Auto;
         if (g == "off" || g == "0" || g == "no" || o.engine == "legacy") m = gpubc7::Mode::Off;
@@ -1343,6 +1470,7 @@ int main(int argc, char** argv)
         else if (g == "force") m = gpubc7::Mode::Force;   // testing: software Vulkan devices too
         else if (g != "auto") die("-gpu must be auto, on or off");
         gpubc7::setMode(m);
+        if (!o.gpuDevice.empty()) gpubc7::setDevices(o.gpuDevice);
     }
     if (o.compressor == "gdeflate") { hapgd::setLevel(o.gdLevel); hapgd::setEnabled(true); }
     else if (o.compressor != "snappy") die("-compressor must be snappy or gdeflate");
@@ -1414,7 +1542,25 @@ int main(int argc, char** argv)
     // delayed the first finished frame by ~100 frames of decoding. 4K: ~40 frames, 8K: ~10,
     // 1080p and smaller: 2 per thread as before. Every frame is split across all cores anyway.
     const size_t frameBytes = size_t(w) * h * 4;
-    const size_t memBudget = size_t(3) << 30;   // 3 GB
+    // PPHAP_MEM_BUDGET_MB (tests): a bigger budget lets more frames be in progress, which keeps the
+    // CPU busy while GPU frames wait to be written in order. Never more than a quarter of the RAM
+    // that is free right now.
+    size_t memBudget = size_t(3) << 30;   // 3 GB
+    if (const char* e = getenv("PPHAP_MEM_BUDGET_MB")) {
+        const long long mb = atoll(e);
+        if (mb >= 256) memBudget = size_t(mb) << 20;
+    }
+    {
+        unsigned long long freeRam = 0;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{ sizeof(ms) };
+        if (GlobalMemoryStatusEx(&ms)) freeRam = ms.ullAvailPhys;
+#elif defined(_SC_AVPHYS_PAGES)   // (not on macOS: there the budget stays as set)
+        const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page > 0) freeRam = (unsigned long long)pages * (unsigned long long)page;
+#endif
+        if (freeRam > 0) memBudget = std::max<size_t>(size_t(1) << 30, std::min<size_t>(memBudget, size_t(freeRam / 4)));
+    }
     const size_t maxInFlight = std::max<size_t>(4, std::min(size_t(nThreads) * 2, memBudget / (frameBytes * 2 + 1)));
     src = std::make_unique<PrefetchSource>(std::move(src), std::max<size_t>(2, std::min<size_t>(8, (size_t(512) << 20) / (frameBytes + 1))));
     std::deque<std::future<std::vector<uint8_t>>> inFlight;
@@ -1424,11 +1570,13 @@ int main(int argc, char** argv)
     auto lastReport = std::chrono::steady_clock::now();
     const auto period = std::chrono::duration<double>(o.statsPeriod);
 
+    std::chrono::steady_clock::time_point firstWritten;   // for the CPU report: start-up vs steady speed
     auto writeOne = [&]() {
         std::vector<uint8_t> encoded = inFlight.front().get();   // rethrows encode errors
         inFlight.pop_front();
         writer->writeVideoFrame(encoded.data(), encoded.size());
         ++framesWritten;
+        if (framesWritten == 1) firstWritten = std::chrono::steady_clock::now();
         if (audio)   // audio up to the end of this frame
             audio->writeUpTo(*writer, (long long)std::floor(double(framesWritten) * audio->sampleRate * double(rate.denominator) / double(rate.numerator) + 0.5));
         bytesWritten += encoded.size();
@@ -1469,6 +1617,32 @@ int main(int argc, char** argv)
     }
 
     progress.emit(framesWritten, bytesWritten, true);
+#ifdef _WIN32
+    // where the CPU time went (the decoder's pipes are closed when src goes away)
+    if (!o.quiet && framesWritten > 0 && getenv("PPHAP_CPU_REPORT")) {
+        src.reset();
+        const double own = cpuSeconds(GetCurrentProcess());
+        double child; bool partial;
+        { std::lock_guard<std::mutex> lock(g_framePipesMutex); child = g_childCpuSeconds; partial = g_childCpuPartial; }
+        fprintf(stderr, "pphap: frames in progress at most: %zu (memory budget %.1f GB)\n", maxInFlight, double(memBudget) / double(1u << 30));
+        fprintf(stderr, "pphap: CPU time: decoding (ffmpeg) %.1f s = %.0f ms per frame%s, encoding (pphap) %.1f s = %.0f ms per frame\n",
+                child, 1000.0 * child / framesWritten, partial ? " (PARTIAL: decoder time not fully counted)" : "",
+                own, 1000.0 * own / framesWritten);
+        const auto end = std::chrono::steady_clock::now();
+        const double startup = std::chrono::duration<double>(firstWritten - progress.start).count();
+        const double rest = std::chrono::duration<double>(end - firstWritten).count();
+        if (framesWritten > 1 && rest > 0)
+            fprintf(stderr, "pphap: timing: first frame written after %.2f s; after that %.2f fps\n",
+                    startup, double(framesWritten - 1) / rest);
+    }
+#endif
+    if (!o.quiet && framesWritten > 0 && gpubc7::framesEncoded() > 0) {
+        const long long g = gpubc7::framesEncoded();
+        const std::string split = gpubc7::framesPerGpu();   // "" with one GPU
+        if (g >= framesWritten) fprintf(stderr, "pphap: all %lld frames were encoded on the GPU", framesWritten);
+        else fprintf(stderr, "pphap: %lld of %lld frames were encoded on the GPU, the rest on the CPU", g, framesWritten);
+        fprintf(stderr, "%s%s%s\n", split.empty() ? "" : " (", split.c_str(), split.empty() ? "" : ")");
+    }
     if (framesWritten == 0 && exitCode == 0) {
         fprintf(stderr, "pphap: error: no frames were read from %s\n", o.input.c_str());
         exitCode = 1;
