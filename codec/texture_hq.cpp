@@ -6,6 +6,7 @@
 #include "hap.h"
 
 #include "rgbcx.h"
+#include "gpu_bc7.hpp"
 #include "bc7decomp.h"
 
 #include <algorithm>
@@ -420,6 +421,26 @@ private:
     void doConvert(const uint8_t* rgba, std::vector<uint8_t>& ycocg, std::vector<uint8_t>& out) override
     {
         const int w = frameSize().width, h = frameSize().height;
+        // 1.5.0: on the GPU when -gpu is on (the same encoder, ported); a frame goes to the CPU below
+        // whenever every GPU is busy, so both work at once
+        if (gpubc7::mode() != gpubc7::Mode::Off) {
+            const int pw = blocksFor(w) * 4, ph = blocksFor(h) * 4;
+            const uint8_t* src = rgba;
+            if (pw != w || ph != h) {          // pad by repeating the last column / row, as gatherBlock does
+                thread_local std::vector<uint8_t> padded;
+                padded.resize(size_t(pw) * ph * 4);
+                for (int y = 0; y < ph; ++y) {
+                    const uint8_t* r = rgba + size_t(std::min(y, h - 1)) * w * 4;
+                    uint8_t* d = &padded[size_t(y) * pw * 4];
+                    memcpy(d, r, size_t(w) * 4);
+                    for (int x = w; x < pw; ++x) memcpy(d + size_t(x) * 4, r + size_t(w - 1) * 4, 4);
+                }
+                src = padded.data();
+            }
+            static const bool gpuOnly = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
+            out.resize(size_t(pw / 4) * (ph / 4) * 16);
+            if (gpubc7::encodeHapQ(src, pw, ph, out.data(), effort_, int(yRad_), gpuOnly)) return;
+        }
         const size_t rowbytes = size_t(w) * 4;
         ycocg.resize(rowbytes * h);
         // same RGB -> [Co, Cg, 0, Y] conversion as 1.0 (so both engines target the same values)

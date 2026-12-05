@@ -418,10 +418,11 @@ void usage()
 "  -alpha 0|1           write 32-bit (alpha) header depth; default: on for alpha variants, off for Hap R\n"
 "  -threads N           encoder threads (default: all cores)\n"
 "  -engine E            accurate (default) | legacy: the pphap 1.0 texture encoders\n"
-"  -gpu off|auto|on     experimental Vulkan GPU encoder for Hap R at -quality fast, working side by\n"
-"                       side with the CPU (frames go to the GPU when it has room). off (default):\n"
-"                       CPU only; auto: the GPU joins in if a test before the first frame shows it\n"
-"                       adds speed; on: the GPU always joins in. Also: PPHAP_GPU=off|auto|on\n"
+"  -gpu off|auto|on     Vulkan GPU encoder for Hap R (-quality fast) and Hap Q / Hap Q Alpha (any\n"
+"                       quality; same bytes as the CPU), working side by side with the CPU (frames\n"
+"                       go to the GPU when it has room). off (default): CPU only; on: the GPU always\n"
+"                       joins in; auto: for Hap R, the GPU joins in if a test before the first frame\n"
+"                       shows it adds speed (Hap Q: as on). Also: PPHAP_GPU=off|auto|on\n"
 "  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
 "                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
 "                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
@@ -1526,7 +1527,9 @@ int main(int argc, char** argv)
                 fs ? fs->colorNote.c_str() : (hapRInput ? "Hap R source, decoded by pphap" : "raw RGB input, no conversion"),
                 textureEngineName(textureEngine()), isHapR ? ", bc7e " : "", isHapR ? bc7eSimdName() : "");
         // 1.2.0: say whether the GPU Hap R encoder can be used (it is tried for Hap R at -quality fast)
-        if (std::string(variant->name) == "hap_r" && quality == 0 && gpubc7::mode() != gpubc7::Mode::Off)
+        // 1.5.0: and for Hap Q / Hap Q Alpha (colour texture), any quality
+        if (((std::string(variant->name) == "hap_r" && quality == 0) || std::string(variant->name).rfind("hap_q", 0) == 0) &&
+            gpubc7::mode() != gpubc7::Mode::Off && textureEngine() == TextureEngine::Accurate)
             fprintf(stderr, "pphap: GPU: %s%s\n", gpubc7::available() ? "" : "not used - ", gpubc7::description().c_str());
         if (o.noise > 0)
             fprintf(stderr, "pphap: noise: %.2f%% (anti-banding grain, new every frame)\n", o.noise);

@@ -1,4 +1,4 @@
-PIXELPRESS HAP 1.4.1 - LICENCES AND SOURCE CODE
+PIXELPRESS HAP 1.5.0 - LICENCES AND SOURCE CODE
 ================================================================================
 
 PixelPress HAP is free software, released at no charge. It is built on several
