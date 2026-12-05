@@ -1,6 +1,6 @@
 # pphap - command-line encoder built from the same codec + QuickTime writer as the plugin
 add_executable(pphap pphap.cpp)
-target_compile_definitions(pphap PRIVATE PPHAP_VERSION="1.4.1" $<$<PLATFORM_ID:Windows>:NOMINMAX _CRT_SECURE_NO_WARNINGS>)
+target_compile_definitions(pphap PRIVATE PPHAP_VERSION="1.5.0" $<$<PLATFORM_ID:Windows>:NOMINMAX _CRT_SECURE_NO_WARNINGS>)
 target_link_libraries(pphap PRIVATE CodecFoundationSession Codec CodecRegistration)
 # 1.1: pphap selects the texture engine and reads the quality report (codec/texture_hq.hpp)
 target_include_directories(pphap PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../codec)

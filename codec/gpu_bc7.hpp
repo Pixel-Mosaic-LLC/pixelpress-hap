@@ -62,6 +62,11 @@ bool encode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
 // (3): the caller then encodes this frame on the CPU, so GPU and CPU work side by side.
 bool tryEncode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
 
+// 1.5.0: Hap Q (scaled YCoCg-DXT5, 16 bytes per block) from padded RGBA (w, h multiples of 4), with
+// the CPU accurate encoder's effort (1..3) and Y search radius. wait = false: false at once when every
+// GPU is busy. False also when no GPU can do Hap Q (it needs 64-bit float support).
+bool encodeHapQ(const uint8_t* rgba, int w, int h, uint8_t* blocksOut, int effort, int yRad, bool wait);
+
 // frames the GPU has encoded so far (for the summary at the end)
 long long framesEncoded();
 // with several GPUs: frames per GPU, e.g. "GPU 1: 40, GPU 2: 38" (in the order of the description); else ""

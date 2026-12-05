@@ -1,5 +1,20 @@
 # PixelPress HAP changelog
 
+## 1.5.0 — 2026-12-05 — Hap Q on the GPU
+- **Hap Q and Hap Q Alpha on the GPU** with `-gpu on` (still off by default): the accurate Hap Q
+  encoder (BC4 brightness + least-squares CoCg) ported to a compute shader
+  (`codec/shaders/hapq_encode.comp`), one block per thread, CPU and GPU together as for Hap R.
+  The output is **the same bytes as the CPU encoder**: the shader keeps the CPU's arithmetic order,
+  adds up errors in double precision, and corrects the GPU's approximate division and square root
+  to the exact IEEE result (checked on 40 million values; files byte-identical on 25 test images and
+  clips at every quality, on an RTX 3080 and a software GPU). 4K Hap Q on an i7-13700K + RTX 3080:
+  Fast 27.2 -> 45.5 fps, High 6.9 -> 44.4 fps (byte-identical to 1.4.1 at both). Needs a GPU with 64-bit float support (NVIDIA, AMD,
+  most Intel); otherwise Hap Q stays on the CPU.
+- A frame larger than a GPU's storage-buffer limit (some GPUs: 128 MB, less than an 8K frame) now
+  goes to the CPU instead of that GPU.
+- Release checks on the RTX 3080 (1.4.1): 8K Hap R 1.9 -> 3.8 fps, 4K ProRes 4444 alpha 5.5 -> 13.2
+  fps, odd sizes, `-gpu auto`, and an 18,240-frame encode at 179 fps (720p).
+
 ## 1.4.1 — 2026-12-04 — GPU Hap R encoding (CPU + GPU together), still off by default
 (1.4.0 was a test build, not released: its 64 MB frame pipe made Hap Q ~9% slower than 1.3.4.)
 - **New BC7 compute shader** (`codec/shaders/bc7_encode.comp`). The 1.2.0 shader ran one block per
