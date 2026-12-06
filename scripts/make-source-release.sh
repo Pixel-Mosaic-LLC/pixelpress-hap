@@ -78,7 +78,7 @@ PF=$(sed -n 's/.*FTV=\([^;]*\);.*/\1/p' scripts/build-ppdecode.sh)
 PH=$(sed -n 's/.*HBV=\([0-9.]*\)$/\1/p' scripts/build-ppdecode.sh)
 [ -n "$PF" ] && [ -n "$PH" ] || { echo "could not read the ppdecode FreeType / HarfBuzz versions"; exit 1; }
 # the exact archives the library was built from (dist/ppdecode-*/source), else fresh downloads
-PSRC=$(ls -d dist/ppdecode-win/source dist/ppdecode-mac/source 2>/dev/null | head -1)
+PSRC=$(ls -d dist/ppdecode-win/source dist/ppdecode-mac/source 2>/dev/null | head -1 || true)
 if [ -n "$PSRC" ] && [ -f "$PSRC/freetype-$PF.tar.xz" ] && [ -f "$PSRC/harfbuzz-$PH.tar.xz" ]; then
   cp "$PSRC"/*.tar.* "$PD/"
 else
