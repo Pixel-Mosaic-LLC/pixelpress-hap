@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.12.0 FATAL_ERROR)
 set(CPACK_PACKAGE_NAME "PixelPressHAP")
 set(CPACK_PACKAGE_VENDOR "Pixel Mosaic")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "PixelPress HAP - Hap / Hap Alpha / Hap Q / Hap R export plugin for Adobe After Effects, Premiere Pro and Media Encoder")
-set(CPACK_PACKAGE_VERSION "1.5.0")
+set(CPACK_PACKAGE_VERSION "1.6.0")
 set(CPACK_PACKAGE_VERSION_MAJOR "1")
 set(CPACK_PACKAGE_VERSION_MINOR "5")
 set(CPACK_PACKAGE_VERSION_PATCH "0")
@@ -58,6 +58,18 @@ if (WIN32)
         message(WARNING "No ffmpeg.exe / ffprobe.exe in ${PP_FFMPEG_WIN_DIR}: the installer will not include them "
                         "(run scripts/build-ffmpeg-win-exe.sh, or set PP_FFMPEG_WIN_DIR)")
     endif ()
+    # 1.6.0: ppdecode.dll (scripts/build-ppdecode.sh win): pphap decodes in its own process with it,
+    # instead of reading frames from ffmpeg.exe through a pipe. Without it pphap still works (pipe).
+    set(PP_PPDECODE_WIN_DIR "${CMAKE_CURRENT_LIST_DIR}/../dist/ppdecode-win" CACHE PATH
+        "folder with ppdecode.dll (in-process decoding for pphap)")
+    if (EXISTS "${PP_PPDECODE_WIN_DIR}/ppdecode.dll")
+        install(FILES "${PP_PPDECODE_WIN_DIR}/ppdecode.dll" DESTINATION . COMPONENT tools)
+        install(FILES "${PP_PPDECODE_WIN_DIR}/build-info.txt"
+                DESTINATION . RENAME "ppdecode-build-info.txt" COMPONENT tools)
+    else ()
+        message(WARNING "No ppdecode.dll in ${PP_PPDECODE_WIN_DIR}: pphap will read frames from ffmpeg.exe "
+                        "through a pipe, as before 1.6.0 (run scripts/build-ppdecode.sh win)")
+    endif ()
     # 1.1.8: pphap.exe needs the Visual C++ runtime (vcruntime140 / msvcp140). Windows doesn't always
     # have it (it usually arrives with Adobe apps), so its DLLs go next to pphap.exe (Microsoft's
     # "app-local" deployment) - pphap then runs on a clean machine with nothing else installed.
@@ -92,6 +104,8 @@ if (WIN32)
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\ffmpeg.exe'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\ffprobe.exe'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\ffmpeg-build-info.txt'
+  Delete '$PROGRAMFILES64\\\\PixelPress\\\\ppdecode.dll'
+  Delete '$PROGRAMFILES64\\\\PixelPress\\\\ppdecode-build-info.txt'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\PixelPressHAP-Licenses.txt'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\vcruntime140*.dll'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\msvcp140*.dll'

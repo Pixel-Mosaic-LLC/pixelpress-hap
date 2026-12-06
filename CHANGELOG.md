@@ -1,5 +1,25 @@
 # PixelPress HAP changelog
 
+## 1.6.0 — not released yet — in-process decoding
+- **pphap decodes in its own process** with the new **ppdecode** library (`ppdecode.dll` /
+  `libppdecode.dylib`, next to pphap; `scripts/build-ppdecode.sh`, `tools/ppdecode/`). ppdecode is
+  FFmpeg 7.1.1's own command-line program built as a library: pphap gives it the same arguments it
+  gave the ffmpeg process, and it hands each frame over in memory instead of through a pipe. So every
+  option (`-ss`, `-to`, `-t`, `-r`, `-vf`, the colour conversion) works exactly as before and the
+  files are the same bytes as 1.5.0's (checked on 8-bit H.264, 10-bit ProRes 4:2:2, odd-sized 4:4:4,
+  RGB, alpha, variable frame rate, video starting after audio, 23.976 with audio, in/out points,
+  frame-rate changes, scaling, text burn-in and Hap sources, with every Hap flavour).
+- Why: on an i7-13700K + RTX 3080, 4K Hap, Hap Alpha and Hap Q (GPU) all stopped at ~49 fps however
+  much CPU or GPU was free, while pphap alone (frames from a file) encodes at ~88 fps. Sending less
+  data through the pipe (RGB instead of ARGB) and two pphaps at once both stayed at ~49 fps
+  together; the cost was in the second process and the pipe, not the encoder.
+- Without ppdecode, or with `PPHAP_DECODER=process`, pphap starts ffmpeg as before; if ppdecode
+  can't start a job (e.g. a filter it doesn't have), pphap says so and uses the ffmpeg program.
+  `PPHAP_DECODER=library` makes that an error instead (tests).
+- The Windows installer puts `ppdecode.dll` next to pphap.exe in `C:\Program Files\PixelPress`;
+  the Mac installer puts `libppdecode.dylib` in `/usr/local/lib`. Its sources are in the
+  ffmpeg-source zip; its licences (FFmpeg LGPL, FreeType, HarfBuzz) are in license.txt.
+
 ## 1.5.0 — 2026-12-05 — Hap Q on the GPU
 - **Hap Q and Hap Q Alpha on the GPU** with `-gpu on` (still off by default): the accurate Hap Q
   encoder (BC4 brightness + least-squares CoCg) ported to a compute shader

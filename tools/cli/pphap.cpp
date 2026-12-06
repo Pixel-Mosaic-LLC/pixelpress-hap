@@ -10,6 +10,8 @@
 //
 // Decoding of -i <file> is done by an ffmpeg executable (next to pphap, on PATH, or $PPHAP_FFMPEG),
 // except Hap R (which ffmpeg cannot decode): pphap reads and decodes Hap R files itself (1.1.7).
+// 1.6.0: with ppdecode next to pphap (tools/ppdecode: ffmpeg's own code as a library) that decoding runs
+// inside pphap - the same ffmpeg arguments and results, no second process and no pipe.
 
 #include <algorithm>
 #include <atomic>
@@ -45,6 +47,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <limits.h>
+#include <dlfcn.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -388,7 +391,9 @@ void usage()
 "\n"
 "Input\n"
 "  -i FILE              any video ffmpeg can decode (ffmpeg next to pphap, on PATH, or $PPHAP_FFMPEG),\n"
-"                       and Hap R, which pphap decodes itself (ffmpeg can't)\n"
+"                       and Hap R, which pphap decodes itself (ffmpeg can't). 1.6.0: with ppdecode next to\n"
+"                       pphap the decoding runs inside pphap (same results, faster); PPHAP_DECODER=process\n"
+"                       uses the ffmpeg program instead\n"
 "  -i -  | -i pipe:0    raw frames on stdin; needs -f rawvideo -pix_fmt -s -r\n"
 "  -f rawvideo          input is raw video\n"
 "  -pix_fmt FMT         raw input pixel format: rgba (default), bgra, argb, rgb24\n"
@@ -872,11 +877,133 @@ struct PrefetchSource : Source {
     }
 };
 
+// 1.6.0: in-process decoding. ppdecode (tools/ppdecode) is FFmpeg's own command-line program built as a
+// library: given the same arguments as the ffmpeg process it runs the same code, and hands each frame
+// to pphap in memory instead of through a pipe. Measured on a 13700K (4K H.264): the pipe and a second
+// process held every encode to ~49 fps while pphap alone encodes at ~88. It sits next to pphap
+// (ppdecode.dll / libppdecode.so / libppdecode.dylib); without it, or with PPHAP_DECODER=process,
+// pphap starts ffmpeg as before.
+struct PpDecodeLib {
+    typedef int (*FrameCb)(void* opaque, const uint8_t* data, size_t size);
+    int (*run)(int argc, char** argv, FrameCb cb, void* opaque) = nullptr;
+    void (*stop)() = nullptr;
+    const char* (*version)() = nullptr;
+    bool ok() const { return run && stop && version; }
+};
+
+static const PpDecodeLib& ppDecodeLib()
+{
+    static PpDecodeLib lib;
+    static bool tried = false;
+    if (tried) return lib;
+    tried = true;
+    const char* mode = getenv("PPHAP_DECODER");
+    if (mode && std::string(mode) == "process") return lib;
+    const char* envPath = getenv("PPHAP_PPDECODE");
+#if defined(_WIN32)
+    const std::string path = envPath && *envPath ? std::string(envPath) : exeDir() + "\\ppdecode.dll";
+    HMODULE h = LoadLibraryExW(widen(path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!h) return lib;
+    lib.run = reinterpret_cast<decltype(lib.run)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_run")));
+    lib.stop = reinterpret_cast<decltype(lib.stop)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_stop")));
+    lib.version = reinterpret_cast<decltype(lib.version)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_version")));
+#else
+#if defined(__APPLE__)
+    const char* file = "libppdecode.dylib";
+#else
+    const char* file = "libppdecode.so";
+#endif
+    // next to pphap (the PixelPress app), or in ../lib (the plugin installer: /usr/local/bin + /usr/local/lib)
+    void* h = nullptr;
+    if (envPath && *envPath) h = dlopen(envPath, RTLD_NOW | RTLD_LOCAL);
+    else
+        for (const std::string& path : { exeDir() + "/" + file, exeDir() + "/../lib/" + file })
+            if (fileExists(path) && (h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)) != nullptr) break;
+    if (!h) return lib;
+    lib.run = reinterpret_cast<decltype(lib.run)>(dlsym(h, "pp_decode_run"));
+    lib.stop = reinterpret_cast<decltype(lib.stop)>(dlsym(h, "pp_decode_stop"));
+    lib.version = reinterpret_cast<decltype(lib.version)>(dlsym(h, "pp_decode_version"));
+#endif
+    if (!lib.ok()) lib = PpDecodeLib();
+    return lib;
+}
+
+// runs ppdecode on its own thread; frames wait in a short queue until read() takes them
+struct InProcessDecoder {
+    const PpDecodeLib& lib;
+    size_t frameBytes;
+    std::vector<std::string> args;
+    std::deque<std::vector<uint8_t>> queue;
+    std::mutex m;
+    std::condition_variable changed;
+    bool done = false, stopping = false;
+    int exitCode = 0;
+    long long delivered = 0;
+    bool badSize = false;
+    std::thread worker;
+
+    InProcessDecoder(const PpDecodeLib& l, std::vector<std::string> a, size_t bytes)
+        : lib(l), frameBytes(bytes), args(std::move(a))
+    {
+        worker = std::thread([this] {
+            std::vector<char*> argv;
+            for (auto& x : args) argv.push_back(&x[0]);
+            argv.push_back(nullptr);
+            const int rc = lib.run(int(argv.size()) - 1, argv.data(), &InProcessDecoder::onFrame, this);
+            std::lock_guard<std::mutex> lock(m);
+            exitCode = rc;
+            done = true;
+            changed.notify_all();
+        });
+    }
+    ~InProcessDecoder()
+    {
+        bool running;
+        { std::lock_guard<std::mutex> lock(m); stopping = true; running = !done; }
+        changed.notify_all();
+        if (running) lib.stop();   // as Ctrl-C would; frames still on their way are dropped (onFrame)
+        if (worker.joinable()) worker.join();
+    }
+    static int onFrame(void* opaque, const uint8_t* data, size_t size)
+    {
+        auto* self = static_cast<InProcessDecoder*>(opaque);
+        if (size != self->frameBytes) {   // never expected: a raw ARGB packet is one whole frame
+            std::lock_guard<std::mutex> lock(self->m);
+            self->badSize = true;
+            return -1;
+        }
+        std::vector<uint8_t> f(data, data + size);
+        std::unique_lock<std::mutex> lock(self->m);
+        self->changed.wait(lock, [&] { return self->stopping || self->queue.size() < 3; });
+        // stopping: frames still on their way are dropped quietly while ffmpeg winds down (pp_decode_stop,
+        // as Ctrl-C would); refusing them would make ffmpeg print errors
+        if (self->stopping) return 0;
+        self->queue.push_back(std::move(f));
+        ++self->delivered;
+        self->changed.notify_all();
+        return 0;
+    }
+    // false at the end of the frames
+    bool read(std::vector<uint8_t>& out)
+    {
+        std::unique_lock<std::mutex> lock(m);
+        changed.wait(lock, [&] { return !queue.empty() || done; });
+        if (queue.empty()) return false;
+        out = std::move(queue.front());
+        queue.pop_front();
+        changed.notify_all();
+        return true;
+    }
+};
+
 struct FfmpegSource : Source {
     FILE* pipe = nullptr;
     double trimDuration = -1;       // seconds after -ss, when an out point is set
     std::string colorNote;
-    ~FfmpegSource() override { if (pipe) pclose(pipe); }
+    std::string cmd;                // the ffmpeg process's command line
+    std::unique_ptr<InProcessDecoder> inProcess;   // 1.6.0
+    bool usedFallback = false;
+    ~FfmpegSource() override { inProcess.reset(); if (pipe) pclose(pipe); }
 
     FfmpegSource(const Options& o)
     {
@@ -957,12 +1084,15 @@ struct FfmpegSource : Source {
         }
 
         // -ss before -i: fast seek, then ffmpeg decodes up to the exact frame (frame-accurate)
-        std::string cmd = shellQuote(ffmpeg) + " -v error -nostdin";
-        if (!o.ss.empty()) { char sb[64]; snprintf(sb, sizeof(sb), "%.6f", parseTime(o.ss)); cmd += std::string(" -ss ") + sb; }
+        cmd = shellQuote(ffmpeg) + " -v error -nostdin";
+        std::vector<std::string> args = { "ffmpeg", "-v", "error", "-nostdin" };   // 1.6.0: the same, for ppdecode
+        if (!o.ss.empty()) { char sb[64]; snprintf(sb, sizeof(sb), "%.6f", parseTime(o.ss)); cmd += std::string(" -ss ") + sb; args.insert(args.end(), { "-ss", sb }); }
         cmd += " -i " + shellQuote(o.input) + " -map 0:v:0 -an -sn";
-        if (!o.to.empty() || !o.t.empty()) { char tb[64]; snprintf(tb, sizeof(tb), "%.6f", trimDuration > 0 ? trimDuration : 0.0); cmd += std::string(" -t ") + tb; }
-        if (o.rate) { char rb[64]; snprintf(rb, sizeof(rb), "%lld/%lld", (long long)rate.numerator, (long long)rate.denominator); cmd += std::string(" -r ") + rb; }
-        if (o.maxFrames > 0) cmd += " -frames:v " + std::to_string(o.maxFrames);   // ffmpeg stops cleanly by itself
+        args.insert(args.end(), { "-i", o.input, "-map", "0:v:0", "-an", "-sn" });
+        if (!o.to.empty() || !o.t.empty()) { char tb[64]; snprintf(tb, sizeof(tb), "%.6f", trimDuration > 0 ? trimDuration : 0.0); cmd += std::string(" -t ") + tb; args.insert(args.end(), { "-t", tb }); }
+        if (o.rate) { char rb[64]; snprintf(rb, sizeof(rb), "%lld/%lld", (long long)rate.numerator, (long long)rate.denominator); cmd += std::string(" -r ") + rb; args.insert(args.end(), { "-r", rb }); }
+        if (o.maxFrames > 0) { cmd += " -frames:v " + std::to_string(o.maxFrames); args.insert(args.end(), { "-frames:v", std::to_string(o.maxFrames) }); }   // ffmpeg stops cleanly by itself
+        std::string vfArg = o.vf;
         if (!o.vf.empty()) cmd += " -vf " + shellQuote(o.vf);
         colorNote = "ffmpeg default conversion";
         if (o.colorConv == "accurate") {
@@ -973,14 +1103,44 @@ struct FfmpegSource : Source {
                 auto pos = cmd.find(" -vf ");
                 if (pos != std::string::npos) cmd = cmd.substr(0, pos);   // -vf is the last option added so far
                 cmd += " -vf " + shellQuote(chain);
+                vfArg = chain;
             }
         }
         cmd += " -f rawvideo -pix_fmt argb -";
-        pipe = openFramePipe(cmd);
-        if (!pipe) die("could not run ffmpeg (" + ffmpeg + ")");
+        if (!vfArg.empty()) args.insert(args.end(), { "-vf", vfArg });
+#ifdef _WIN32
+        args.insert(args.end(), { "-f", "rawvideo", "-pix_fmt", "argb", "-y", "NUL" });   // nothing is written: frames go to pphap
+#else
+        args.insert(args.end(), { "-f", "rawvideo", "-pix_fmt", "argb", "-y", "/dev/null" });
+#endif
+        const PpDecodeLib& lib = ppDecodeLib();
+        const char* mode = getenv("PPHAP_DECODER");
+        if (lib.ok()) {
+            inProcess = std::make_unique<InProcessDecoder>(lib, std::move(args), size_t(width) * height * 4);
+            colorNote += "; decoded in-process";
+        } else {
+            if (mode && std::string(mode) == "library") die("PPHAP_DECODER=library, but ppdecode was not found next to pphap");
+            pipe = openFramePipe(cmd);
+            if (!pipe) die("could not run ffmpeg (" + ffmpeg + ")");
+        }
     }
     bool read(std::vector<uint8_t>& argb) override
     {
+        if (inProcess) {
+            if (inProcess->read(argb)) return true;
+            // ppdecode could not start this one (nothing decoded and an error): the ffmpeg process instead
+            if (inProcess->delivered == 0 && (inProcess->exitCode != 0 || inProcess->badSize)) {
+                const char* mode = getenv("PPHAP_DECODER");
+                if (mode && std::string(mode) == "library") return false;
+                fprintf(stderr, "pphap: in-process decoding did not start (code %d); using the ffmpeg program instead\n", inProcess->exitCode);
+                inProcess.reset();
+                usedFallback = true;
+                pipe = openFramePipe(cmd);
+                if (!pipe) die("could not run ffmpeg");
+            } else {
+                return false;
+            }
+        }
         argb.resize(size_t(width) * height * 4);
         return readFully(pipe, argb.data(), argb.size());
     }
