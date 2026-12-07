@@ -1,6 +1,6 @@
 # PixelPress HAP changelog
 
-## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, timing report
+## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **Frames go from ffmpeg's colour conversion to the encoder without being copied.** ppdecode 2 asks
   ffmpeg for its frames wrapped (`-c:v wrapped_avframe`) instead of copied into packets, and hands pphap
   a reference to each picture, which goes back to ffmpeg once the encoder has copied it. Two 33 MB copies
@@ -24,6 +24,19 @@
   CPU keeps up (e.g. Hap R on a desktop CPU), both still work at once. `PPHAP_GPU_SPLIT=always` gives the
   old behaviour (tests). Which engine encodes a frame doesn't change Hap Q's bytes; the timing report
   shows the measured frame times and how many frames waited.
+- **Hap and Hap Alpha on the GPU** (`-gpu on|auto`), side by side with the CPU like Hap Q, with the same bytes
+  as the CPU: a new compute shader (`codec/shaders/bc1_encode.comp`) ports rgbcx's BC1 encoder for the three
+  quality settings (levels 5 / 10 / 18) and its BC4 alpha encoder, with the CPU's float order, no fused
+  multiply-adds, exact division and rgbcx's own tables and constants (exported at start-up). Checked block by
+  block against the CPU on ~1.7 million blocks (synthetic and real, 4K, odd sizes) and through pphap on every
+  quality. Needs a GPU with 64-bit float support (as Hap Q); `PPHAP_GPU_NO_HAP=1` keeps them on the CPU.
+- **No RGBA copy before the GPU.** With the GPU on, pphap keeps each decoded frame until its encode is done
+  and the GPU reads it directly (turning ARGB into RGBA and padding odd sizes while copying it in); the copy
+  the CPU encoders need is made only for frames that end up on the CPU (`PPHAP_KEEP_FRAMES=0`: copy first).
+- **GPU timing measured on the GPU** (`PPHAP_TIMING=1`): copy in, encoding and copy out per frame from Vulkan
+  timestamps. Speed settings that can't change the output, for tests: `PPHAP_GPU_BATCH` (blocks per
+  dispatch, 4096-131072, default 16384) and `PPHAP_GPU_GROUP` (threads per workgroup for Hap / Hap Alpha /
+  Hap Q, 32 / 64 / 128, default 64). The Hap Q shader skips one exact division (1/scale) per candidate.
 - ppdecode exports `pp_decode_run2` / `pp_decode_release` instead of `pp_decode_run` (pphap 1.6.0 with
   the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
   D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).

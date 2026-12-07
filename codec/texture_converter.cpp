@@ -22,6 +22,14 @@ extern "C" {
 #include <thread>
 #include <string>
 
+static std::atomic<bool> g_keepExternal{ false };
+static thread_local bool t_gpuTried = false;
+void setKeepExternalFrames(bool on) { g_keepExternal = on; }
+bool keepExternalFrames() { return g_keepExternal; }
+bool gpuTriedThisFrame() { return t_gpuTried; }
+GpuTriedScope::GpuTriedScope(bool on) : prev(t_gpuTried) { t_gpuTried = on; }
+GpuTriedScope::~GpuTriedScope() { t_gpuTried = prev; }
+
 static int roundUpToMultipleOf4(int n)
 {
 	return (n + 3) & ~3;
@@ -254,20 +262,33 @@ private:
 		// (up to 3 frames), otherwise it is encoded on the CPU like any other frame, so the GPU only
 		// ever adds speed. PPHAP_GPU_ONLY=1 (tests): every frame waits for the GPU instead.
 		if (quality_ == kSquishEncoderFastQuality && gpubc7::mode() != gpubc7::Mode::Off && useGpu()) {
-			const uint8_t* padded = paddedFrame(in_rgba);
-			static const bool gpuOnly = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
-			const int pw = blocksWide() * 4, ph = blocksHigh() * 4;
-			if (gpuOnly ? gpubc7::encode(padded, pw, ph, outputBuffer.data())
-			            : gpubc7::tryEncode(padded, pw, ph, outputBuffer.data())) {
-				return;
+			if (!gpuTriedThisFrame()) {
+				gpubc7::Source s;
+				s.data = in_rgba; s.stride = size_t(frameSize().width) * 4; s.w = frameSize().width; s.h = frameSize().height;
+				if (gpubc7::encodeBC7(s, outputBuffer.data(), gpuOnly())) return;   // (the GPU pads the frame)
 			}
 			// 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
 			const auto t0 = std::chrono::steady_clock::now();
 			encodeCpu(in_rgba, outputBuffer.data());
-			gpubc7::noteCpuFrame(false, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+			gpubc7::noteCpuFrame(gpubc7::Work::BC7, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 			return;
 		}
 		encodeCpu(in_rgba, outputBuffer.data());
+	}
+
+	// 1.7.0: straight from pphap's frame
+	bool doConvertOnGpu(const gpubc7::Source& src, std::vector<uint8_t>& outputBuffer) override
+	{
+		if (quality_ != kSquishEncoderFastQuality || gpubc7::mode() == gpubc7::Mode::Off || !useGpu()) return false;
+		outputBuffer.resize(size());
+		return gpubc7::encodeBC7(src, outputBuffer.data(), gpuOnly());
+	}
+
+	// PPHAP_GPU_ONLY=1 (tests): every frame waits for the GPU
+	static bool gpuOnly()
+	{
+		static const bool on = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
+		return on;
 	}
 
 	// the frame padded to whole 4x4 blocks by repeating the last column / row (as the CPU path does).

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <math.h>
 #include <vector>
+#include <mutex>
 
 namespace rgbcx
 {
@@ -3335,6 +3336,49 @@ namespace rgbcx
 		unpack_bc4((const uint8_t*)pBlock_bits + sizeof(bc4_block), (uint8_t*)pPixels + chan1, stride);
 	}
 		
+	// PixelPress HAP 1.7.0: the tables and float constants the BC1 encoder uses, for the GPU port
+	// (codec/shaders/bc1_encode.comp; layout documented there). Call after init().
+	void pp_export_bc1_tables(std::vector<uint32_t>& out)
+	{
+		assert(g_initialized);
+		out.clear();
+		auto f2u = [](float f) { uint32_t u; memcpy(&u, &f, 4); return u; };
+		const bc1_match_entry* m[4] = { g_bc1_match5_equals_1, g_bc1_match6_equals_1, g_bc1_match5_half, g_bc1_match6_half };
+		for (int t = 0; t < 4; t++)
+			for (int i = 0; i < 256; i++)
+				out.push_back(m[t][i].m_hi | (m[t][i].m_lo << 8) | (m[t][i].m_e << 16));
+		for (int i = 0; i < 4096; i++) out.push_back(g_total_ordering4_hash[i]);
+		for (int i = 0; i < 256; i++) out.push_back(g_total_ordering3_hash[i]);
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS4; i++)
+			out.push_back(g_unique_total_orders4[i][0] | (g_unique_total_orders4[i][1] << 8) | (g_unique_total_orders4[i][2] << 16) | ((uint32_t)g_unique_total_orders4[i][3] << 24));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS3; i++)
+			out.push_back(g_unique_total_orders3[i][0] | (g_unique_total_orders3[i][1] << 8) | (g_unique_total_orders3[i][2] << 16));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS4; i++)
+			for (uint32_t q = 0; q < 128; q += 2)
+			{
+				const uint32_t a = q < MAX_TOTAL_ORDERINGS4 ? g_best_total_orderings4[i][q] : 0, b = q + 1 < MAX_TOTAL_ORDERINGS4 ? g_best_total_orderings4[i][q + 1] : 0;
+				out.push_back(a | (b << 16));
+			}
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS3; i++)
+			for (uint32_t q = 0; q < 32; q += 4)
+				out.push_back(g_best_total_orderings3[i][q] | (g_best_total_orderings3[i][q + 1] << 8) | (g_best_total_orderings3[i][q + 2] << 16) | ((uint32_t)g_best_total_orderings3[i][q + 3] << 24));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS4; i++)
+			for (int k = 0; k < 3; k++) out.push_back(f2u(g_selector_factors4[i][k]));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS3; i++)
+			for (int k = 0; k < 3; k++) out.push_back(f2u(g_selector_factors3[i][k]));
+		for (int i = 0; i < 32; i++) out.push_back(f2u(g_midpoint5[i]));
+		for (int i = 0; i < 64; i++) out.push_back(f2u(g_midpoint6[i]));
+		// the constants as the compiler made them for the CPU code above
+		const float c[7] = { 1.0f / 255.0f, 3.0f / 255.0f, 2.0f / 255.0f, 8.0f / 255.0f, .00000125f, 1.0f / 16.0f, 15.0f / 16.0f };
+		for (float v : c) out.push_back(f2u(v));
+	}
+	uint32_t pp_bc1_max_total_orderings4() { return MAX_TOTAL_ORDERINGS4; }
+	void pp_init_once()
+	{
+		static std::once_flag once;
+		std::call_once(once, []() { init(bc1_approx_mode::cBC1Ideal); });
+	}
+
 } // namespace rgbcx
 
 

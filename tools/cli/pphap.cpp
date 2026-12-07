@@ -426,11 +426,11 @@ void usage()
 "  -alpha 0|1           write 32-bit (alpha) header depth; default: on for alpha variants, off for Hap R\n"
 "  -threads N           encoder threads (default: all cores)\n"
 "  -engine E            accurate (default) | legacy: the pphap 1.0 texture encoders\n"
-"  -gpu off|auto|on     Vulkan GPU encoder for Hap R (-quality fast) and Hap Q / Hap Q Alpha (any\n"
-"                       quality; same bytes as the CPU), working side by side with the CPU (frames\n"
+"  -gpu off|auto|on     Vulkan GPU encoder for Hap R (-quality fast), and for Hap, Hap Alpha, Hap Q and\n"
+"                       Hap Q Alpha (any quality; same bytes as the CPU), working side by side with the CPU (frames\n"
 "                       go to the GPU when it has room). off (default): CPU only; on: the GPU always\n"
 "                       joins in; auto: for Hap R, the GPU joins in if a test before the first frame\n"
-"                       shows it adds speed (Hap Q: as on). Also: PPHAP_GPU=off|auto|on\n"
+"                       shows it adds speed (the others: as on). Also: PPHAP_GPU=off|auto|on\n"
 "  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
 "                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
 "                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
@@ -1770,6 +1770,11 @@ int main(int argc, char** argv)
     if (o.compressor == "gdeflate") { hapgd::setLevel(o.gdLevel); hapgd::setEnabled(true); }
     else if (o.compressor != "snappy") die("-compressor must be snappy or gdeflate");
     enableQualityReport(o.psnr);
+    // 1.7.0: each frame stays alive until its encode is done, so the GPU can read it straight from the decoder
+    // (no RGBA copy first); only with the GPU on (PPHAP_KEEP_FRAMES=0: copy first, as 1.6.0)
+    const bool keepFrames = gpubc7::mode() != gpubc7::Mode::Off && o.noise <= 0 && !o.psnr &&
+                            !(getenv("PPHAP_KEEP_FRAMES") && *getenv("PPHAP_KEEP_FRAMES") == '0');
+    setKeepExternalFrames(keepFrames);
     auto codec = CodecRegistry::codec();
     std::string encoderName = variant->name;
     for (const auto& named : codec->details().subtypes) if (named.first == variant->cc) encoderName = named.second;
@@ -1822,7 +1827,8 @@ int main(int argc, char** argv)
                 textureEngineName(textureEngine()), isHapR ? ", bc7e " : "", isHapR ? bc7eSimdName() : "");
         // 1.2.0: say whether the GPU Hap R encoder can be used (it is tried for Hap R at -quality fast)
         // 1.5.0: and for Hap Q / Hap Q Alpha (colour texture), any quality
-        if (((std::string(variant->name) == "hap_r" && quality == 0) || std::string(variant->name).rfind("hap_q", 0) == 0) &&
+        if (((std::string(variant->name) == "hap_r" && quality == 0) || std::string(variant->name).rfind("hap_q", 0) == 0 ||
+             std::string(variant->name) == "hap" || std::string(variant->name) == "hap_alpha") &&
             gpubc7::mode() != gpubc7::Mode::Off && textureEngine() == TextureEngine::Accurate)
             fprintf(stderr, "pphap: GPU: %s%s\n", gpubc7::available() ? "" : "not used - ", gpubc7::description().c_str());
         if (o.noise > 0)
@@ -1943,12 +1949,13 @@ int main(int argc, char** argv)
             }
             auto data = std::make_shared<Frame>(std::move(frame));
             frame = Frame();
-            auto fut = std::async(std::launch::async, [data, j = std::shared_ptr<EncoderJob>(std::move(job))]() mutable {
+            auto fut = std::async(std::launch::async, [data, keepFrames, j = std::shared_ptr<EncoderJob>(std::move(job))]() mutable {
                 j->copyExternalToLocal(data->data, data->stride,
                                        FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft));
-                data.reset();   // 1.2.1: the job has its own copy now (1.7.0: an in-process frame goes back to ffmpeg)
+                if (!keepFrames) data.reset();   // 1.2.1: the job has its own copy now (an in-process frame goes back to ffmpeg)
                 EncodeOutput out;
                 j->encode(out);
+                data.reset();                    // 1.7.0: with the GPU, the frame was read during encode
                 return std::move(out.buffer);
             });
             const auto t0 = std::chrono::steady_clock::now();

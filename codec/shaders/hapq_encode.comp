@@ -10,7 +10,7 @@
 //           so the output is the same bytes as the CPU's.
 // Same buffers as the BC7 shader: binding 0 = padded RGBA8 frame, 1 = 16-byte blocks out.
 
-layout(local_size_x = 64) in;
+layout(local_size_x_id = 0) in;   // 1.7.0: threads per workgroup set by gpu_bc7.cpp (64 unless PPHAP_GPU_GROUP)
 
 layout(std430, binding = 0) readonly buffer Pixels { uint px[]; };     // RGBA8 (R in the low byte)
 layout(std430, binding = 1) writeonly buffer Blocks { uvec4 blocks[]; };
@@ -133,7 +133,8 @@ int expand6(int v) { return (v << 2) | (v >> 4); }
 // scoreCoCg: total error (double, pixel order) or 1e300 once it reaches `bound`
 double scoreCoCg(int s, int a5, int a6, int b5, int b6, out uint sel, double bound)
 {
-    precise float inv = divRN(1.0, float(s));
+    // 1.7.0: s is 1, 2 or 4, so 1/s is exact (the same float divRN gives), without the division
+    precise float inv = s == 4 ? 0.25 : (s == 2 ? 0.5 : 1.0);
     precise float c0 = (float(expand5(a5)) - 128.0) * inv, g0 = (float(expand6(a6)) - 128.0) * inv;
     precise float c1 = (float(expand5(b5)) - 128.0) * inv, g1 = (float(expand6(b6)) - 128.0) * inv;
     precise float pcv[4], pgv[4];

@@ -1,0 +1,762 @@
+#version 450
+// PixelPress HAP 1.7.0 - Hap (BC1 / DXT1) and Hap Alpha (BC3 / DXT5) on the GPU, one 4x4 block per thread.
+//
+// A port of the CPU "accurate" encoder (codec/texture_hq.cpp -> external/rgbcx/rgbcx.cpp):
+//   colour -> rgbcx::encode_bc1(level, ...) for the flag sets of levels 5 / 10 / 18 (Fast / Normal / High)
+//   alpha  -> rgbcx::encode_bc4_hq (both 8- and 6-level modes, +-radius endpoint search; integer, exact)
+// rgbcx's float steps (principal axis, least squares, rounding to 5:6:5, the "check 2" selector estimate)
+// use the CPU's arithmetic order, no fused multiply-adds ("precise"), IEEE-exact division (divRN), and
+// the CPU's own float constants and tables (binding 2, filled from rgbcx at start-up), so the output is
+// the same bytes as the CPU's. The CPU's SSE2 selector searches return the whole block's error where the
+// scalar loops stop early; every caller only asks "below the best so far?", so both choose the same.
+// Same buffers as the BC7 shader: binding 0 = padded RGBA8 frame, 1 = blocks out, 2 = tables.
+
+layout(local_size_x_id = 0) in;   // threads per workgroup set by gpu_bc7.cpp (64 unless PPHAP_GPU_GROUP)
+
+layout(std430, binding = 0) readonly buffer Pixels { uint px[]; };     // RGBA8 (R in the low byte)
+layout(std430, binding = 1) writeonly buffer Blocks { uint outw[]; };
+layout(std430, binding = 2) readonly buffer Tables { uint tab[]; };
+
+layout(push_constant) uniform Params {
+    uint width;          // padded frame width in pixels (multiple of 4)
+    uint blocksX;        // width / 4
+    uint startBlock;     // first block of this dispatch
+    uint numBlocks;      // blocks in the whole frame
+    uint flags;          // rgbcx cEncodeBC1* flags
+    uint orderings;      // total_orderings4 | total_orderings3 << 16
+    uint alpha;          // 0 = BC1; else BC3, alpha search radius = alpha >> 8
+    uint tabBase;        // first word of the BC1 tables in binding 2
+} pc;
+
+// rgbcx flags
+const uint F_TOTAL_ORDERINGS = 2u, F_TWO_LS = 4u, F_3COLOR = 16u, F_ITERATIVE = 32u, F_BOUNDING_BOX = 64u,
+           F_FASTER_MSE = 128u, F_FULL_MSE = 256u, F_2DLS = 512u, F_6POWER = 2048u, F_TRY_ALL_INITIAL = 16384u,
+           F_BOUNDING_BOX_INT = 32768u, ROUNDS_SHIFT = 22u, ROUNDS_MASK = 1023u << 22u;
+
+// table layout (words from pc.tabBase); must match gpu_bc7.cpp (bc1Tables)
+const uint O_MATCH = 0u;                       // 4 x 256: match5_equals_1, match6_equals_1, match5_half, match6_half (hi | lo << 8 | e << 16)
+const uint O_HASH4 = O_MATCH + 1024u;          // 4096
+const uint O_HASH3 = O_HASH4 + 4096u;          // 256
+const uint O_ORD4 = O_HASH3 + 256u;            // 969 x (4 bytes)
+const uint O_ORD3 = O_ORD4 + 969u;             // 153 x (3 bytes)
+const uint O_BEST4 = O_ORD3 + 153u;            // 969 x 128 uint16, two per word
+const uint O_BEST3 = O_BEST4 + 969u * 64u;     // 153 x 32 bytes, four per word
+const uint O_SF4 = O_BEST3 + 153u * 8u;        // 969 x 3 floats
+const uint O_SF3 = O_SF4 + 969u * 3u;          // 153 x 3 floats
+const uint O_MID5 = O_SF3 + 153u * 3u;         // 32 floats
+const uint O_MID6 = O_MID5 + 32u;              // 64 floats
+const uint O_CONST = O_MID6 + 64u;             // 1/255, 3/255, 2/255, 8/255, .00000125f, 1/16, 15/16
+
+const uint TOTAL_ORDER_4_0_16 = 15u, TOTAL_ORDER_4_1_16 = 700u, TOTAL_ORDER_4_2_16 = 753u, TOTAL_ORDER_4_3_16 = 515u;
+const uint TOTAL_ORDER_3_0_16 = 12u, TOTAL_ORDER_3_1_16 = 15u, TOTAL_ORDER_3_2_16 = 89u;
+
+uint T(uint i) { return tab[pc.tabBase + i]; }
+float TF(uint i) { return uintBitsToFloat(tab[pc.tabBase + i]); }
+float K(uint i) { return TF(O_CONST + i); }
+
+// match tables: which = 0 match5_equals_1, 1 match6_equals_1, 2 match5_half, 3 match6_half
+uint mHi(uint which, int v) { return T(O_MATCH + which * 256u + uint(v)) & 255u; }
+uint mLo(uint which, int v) { return (T(O_MATCH + which * 256u + uint(v)) >> 8) & 255u; }
+uint mE(uint which, int v)  { return (T(O_MATCH + which * 256u + uint(v)) >> 16) & 255u; }
+
+uint ord4(uint s, uint k) { return (T(O_ORD4 + s) >> (8u * k)) & 255u; }
+uint ord3(uint s, uint k) { return (T(O_ORD3 + s) >> (8u * k)) & 255u; }
+uint best4(uint s, uint q) { return (T(O_BEST4 + s * 64u + (q >> 1)) >> (16u * (q & 1u))) & 0xffffu; }
+uint best3(uint s, uint q) { return (T(O_BEST3 + s * 8u + (q >> 2)) >> (8u * (q & 3u))) & 255u; }
+
+// ---- IEEE-exact division (as in hapq_encode.comp) ------------------------------------------------
+float nextUp(float v)   { return v == 0.0 ? uintBitsToFloat(1u) : (v > 0.0 ? uintBitsToFloat(floatBitsToUint(v) + 1u) : uintBitsToFloat(floatBitsToUint(v) - 1u)); }
+float nextDown(float v) { return -nextUp(-v); }
+float divRN(float a, float b)
+{
+    precise float q = a / b;
+    const double da = double(a), db = double(b), sg = db > 0.0lf ? 1.0lf : -1.0lf;
+    for (int k = 0; k < 4; ++k) {
+        const float up = nextUp(q), dn = nextDown(q);
+        const double mu = (double(q) + double(up)) * 0.5lf, md = (double(dn) + double(q)) * 0.5lf;
+        if ((da - mu * db) * sg > 0.0lf) q = up;
+        else if ((da - md * db) * sg < 0.0lf) q = dn;
+        else break;
+    }
+    return q;
+}
+
+// ---- the block -----------------------------------------------------------------------------------
+int pr[16], pg[16], pb[16], pa[16];
+
+int to5(int v) { int t = v * 31 + 128; return (t + (t >> 8)) >> 8; }
+int to6(int v) { int t = v * 63 + 128; return (t + (t >> 8)) >> 8; }
+int sq(int a) { return a * a; }
+
+// selectors are 2 bits each, pixel i at bit 2i
+uint selAt(uint s, int i) { return (s >> uint(2 * i)) & 3u; }
+
+// cBC1Ideal palette
+void colors4(int lr, int lg, int lb, int hr, int hg, int hb, out int cr[4], out int cg[4], out int cb[4])
+{
+    cr[0] = (lr << 3) | (lr >> 2); cg[0] = (lg << 2) | (lg >> 4); cb[0] = (lb << 3) | (lb >> 2);
+    cr[3] = (hr << 3) | (hr >> 2); cg[3] = (hg << 2) | (hg >> 4); cb[3] = (hb << 3) | (hb >> 2);
+    cr[1] = (cr[0] * 2 + cr[3]) / 3; cg[1] = (cg[0] * 2 + cg[3]) / 3; cb[1] = (cb[0] * 2 + cb[3]) / 3;
+    cr[2] = (cr[3] * 2 + cr[0]) / 3; cg[2] = (cg[3] * 2 + cg[0]) / 3; cb[2] = (cb[3] * 2 + cb[0]) / 3;
+}
+void colors3(int lr, int lg, int lb, int hr, int hg, int hb, out int cr[4], out int cg[4], out int cb[4])
+{
+    cr[0] = (lr << 3) | (lr >> 2); cg[0] = (lg << 2) | (lg >> 4); cb[0] = (lb << 3) | (lb >> 2);
+    cr[1] = (hr << 3) | (hr >> 2); cg[1] = (hg << 2) | (hg >> 4); cb[1] = (hb << 3) | (hb >> 2);
+    cr[2] = (cr[0] + cr[1]) / 2; cg[2] = (cg[0] + cg[1]) / 2; cb[2] = (cb[0] + cb[1]) / 2;
+    cr[3] = 0; cg[3] = 0; cb[3] = 0;   // the black texel (only with use_black)
+}
+
+uint findSels4NoErr(int lr, int lg, int lb, int hr, int hg, int hb)
+{
+    int cr[4], cg[4], cb[4];
+    colors4(lr, lg, lb, hr, hg, hb, cr, cg, cb);
+    int ar = cr[3] - cr[0], ag = cg[3] - cg[0], ab = cb[3] - cb[0];
+    int dots[4];
+    for (int i = 0; i < 4; ++i) dots[i] = cr[i] * ar + cg[i] * ag + cb[i] * ab;
+    const int t0 = dots[0] + dots[1], t1 = dots[1] + dots[2], t2 = dots[2] + dots[3];
+    ar *= 2; ag *= 2; ab *= 2;
+    uint sels = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const int d = pr[i] * ar + pg[i] * ag + pb[i] * ab;
+        const int c = int(d <= t0) + int(d < t1) + int(d < t2);
+        sels |= uint(3 - c) << uint(2 * i);
+    }
+    return sels;
+}
+
+uint findSels4Fast(int lr, int lg, int lb, int hr, int hg, int hb, out uint sels)
+{
+    int cr[4], cg[4], cb[4];
+    colors4(lr, lg, lb, hr, hg, hb, cr, cg, cb);
+    int ar = cr[3] - cr[0], ag = cg[3] - cg[0], ab = cb[3] - cb[0];
+    int dots[4];
+    for (int i = 0; i < 4; ++i) dots[i] = cr[i] * ar + cg[i] * ag + cb[i] * ab;
+    const int t0 = dots[0] + dots[1], t1 = dots[1] + dots[2], t2 = dots[2] + dots[3];
+    ar *= 2; ag *= 2; ab *= 2;
+    uint total = 0u;
+    sels = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const int d = pr[i] * ar + pg[i] * ag + pb[i] * ab;
+        const int s = 3 - (int(d <= t0) + int(d < t1) + int(d < t2));
+        sels |= uint(s) << uint(2 * i);
+        total += uint(sq(pr[i] - cr[s]) + sq(pg[i] - cg[s]) + sq(pb[i] - cb[s]));
+    }
+    return total;
+}
+
+uint findSels4Check2(int lr, int lg, int lb, int hr, int hg, int hb, out uint sels)
+{
+    int cr[4], cg[4], cb[4];
+    colors4(lr, lg, lb, hr, hg, hb, cr, cg, cb);
+    const int dr = cr[3] - cr[0], dg = cg[3] - cg[0], db = cb[3] - cb[0];
+    precise float den = float(sq(dr) + sq(dg) + sq(db)) + K(4u);
+    const float f = divRN(4.0, den);
+    uint total = 0u;
+    sels = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const int dot = (pr[i] - cr[0]) * dr + (pg[i] - cg[0]) * dg + (pb[i] - cb[0]) * db;
+        precise float v = float(dot) * f + 0.5;
+        int s = clamp(int(v), 1, 3);
+        const uint e0 = uint(sq(cr[s - 1] - pr[i]) + sq(cg[s - 1] - pg[i]) + sq(cb[s - 1] - pb[i]));
+        const uint e1 = uint(sq(cr[s] - pr[i]) + sq(cg[s] - pg[i]) + sq(cb[s] - pb[i]));
+        int bs = s;
+        uint be = e1;
+        if (e0 == e1) { if (bs - 1 == 0) bs = 0; }
+        else if (e0 < be) { bs = s - 1; be = e0; }
+        total += be;
+        sels |= uint(bs) << uint(2 * i);
+    }
+    return total;
+}
+
+uint findSels4Full(int lr, int lg, int lb, int hr, int hg, int hb, out uint sels)
+{
+    int cr[4], cg[4], cb[4];
+    colors4(lr, lg, lb, hr, hg, hb, cr, cg, cb);
+    uint total = 0u;
+    sels = 0u;
+    for (int i = 0; i < 16; ++i) {
+        uint be = uint(sq(cr[0] - pr[i]) + sq(cg[0] - pg[i]) + sq(cb[0] - pb[i]));
+        uint bs = 0u;
+        for (int j = 1; j < 4 && be != 0u; ++j) {
+            const uint e = uint(sq(cr[j] - pr[i]) + sq(cg[j] - pg[i]) + sq(cb[j] - pb[i]));
+            if (e < be || (e == be && j == 3)) { be = e; bs = uint(j); }
+        }
+        total += be;
+        sels |= bs << uint(2 * i);
+    }
+    return total;
+}
+
+uint findSels4(uint flags, int lr, int lg, int lb, int hr, int hg, int hb, out uint sels)
+{
+    if ((flags & F_FASTER_MSE) != 0u) return findSels4Fast(lr, lg, lb, hr, hg, hb, sels);
+    if ((flags & F_FULL_MSE) != 0u) return findSels4Full(lr, lg, lb, hr, hg, hb, sels);
+    return findSels4Check2(lr, lg, lb, hr, hg, hb, sels);
+}
+
+uint findSels3(bool useBlack, int lr, int lg, int lb, int hr, int hg, int hb, out uint sels)
+{
+    int cr[4], cg[4], cb[4];
+    colors3(lr, lg, lb, hr, hg, hb, cr, cg, cb);
+    uint total = 0u;
+    sels = 0u;
+    for (int i = 0; i < 16; ++i) {
+        uint be = uint(sq(cr[0] - pr[i]) + sq(cg[0] - pg[i]) + sq(cb[0] - pb[i]));
+        uint bs = 0u;
+        for (int j = 1; j < (useBlack ? 4 : 3); ++j) {
+            const uint e = uint(sq(cr[j] - pr[i]) + sq(cg[j] - pg[i]) + sq(cb[j] - pb[i]));
+            if (e < be) { be = e; bs = uint(j); }
+        }
+        total += be;
+        sels |= bs << uint(2 * i);
+    }
+    return total;
+}
+
+// rgbcx precise_round_565(xl, xh, lr, lg, lb, hr, hg, hb)
+void roundTo565(vec3 xl, vec3 xh, out int lr, out int lg, out int lb, out int hr, out int hg, out int hb)
+{
+    precise float t0 = xl.x * 31.0, t1 = xl.y * 63.0, t2 = xl.z * 31.0, t3 = xh.x * 31.0, t4 = xh.y * 63.0, t5 = xh.z * 31.0;
+    lr = int(t0); lg = int(t1); lb = int(t2);
+    hr = int(t3); hg = int(t4); hb = int(t5);
+    if (uint(lr | lb | hr | hb) > 31u) {
+        lr = uint(lr) > 31u ? ((~lr) >> 31) & 31 : lr;
+        hr = uint(hr) > 31u ? ((~hr) >> 31) & 31 : hr;
+        lb = uint(lb) > 31u ? ((~lb) >> 31) & 31 : lb;
+        hb = uint(hb) > 31u ? ((~hb) >> 31) & 31 : hb;
+    }
+    if (uint(lg | hg) > 63u) {
+        lg = uint(lg) > 63u ? ((~lg) >> 31) & 63 : lg;
+        hg = uint(hg) > 63u ? ((~hg) >> 31) & 63 : hg;
+    }
+    lr = (lr + int(xl.x > TF(O_MID5 + uint(lr)))) & 31;
+    lg = (lg + int(xl.y > TF(O_MID6 + uint(lg)))) & 63;
+    lb = (lb + int(xl.z > TF(O_MID5 + uint(lb)))) & 31;
+    hr = (hr + int(xh.x > TF(O_MID5 + uint(hr)))) & 31;
+    hg = (hg + int(xh.y > TF(O_MID6 + uint(hg)))) & 63;
+    hb = (hb + int(xh.z > TF(O_MID5 + uint(hb)))) & 31;
+}
+
+// least squares from selectors (4-colour); false when every selector is the same
+bool lsFromSels4(uint sels, int tr, int tg, int tb, out vec3 xl, out vec3 xh)
+{
+    uint uqr = 0u, uqg = 0u, uqb = 0u, wacc = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const uint s = selAt(sels, i);
+        wacc += s == 0u ? 0x000009u : (s == 1u ? 0x010204u : (s == 2u ? 0x040201u : 0x090000u));
+        uqr += s * uint(pr[i]); uqg += s * uint(pg[i]); uqb += s * uint(pb[i]);
+    }
+    const int q10r = tr * 3 - int(uqr), q10g = tg * 3 - int(uqg), q10b = tb * 3 - int(uqb);
+    precise float z00 = float((wacc >> 16) & 255u), z10 = float((wacc >> 8) & 255u), z11 = float(wacc & 255u), z01 = z10;
+    precise float det = z00 * z11 - z01 * z10;
+    xl = vec3(0.0); xh = vec3(0.0);
+    if (abs(det) < 1e-8) return false;
+    det = divRN(K(1u), det);
+    precise float iz00 = z11 * det, iz01 = -z01 * det, iz10 = -z10 * det, iz11 = z00 * det;
+    precise vec3 l, h;
+    l.x = iz00 * float(uqr) + iz01 * float(q10r); h.x = iz10 * float(uqr) + iz11 * float(q10r);
+    l.y = iz00 * float(uqg) + iz01 * float(q10g); h.y = iz10 * float(uqg) + iz11 * float(q10g);
+    l.z = iz00 * float(uqb) + iz01 * float(q10b); h.z = iz10 * float(uqb) + iz11 * float(q10b);
+    xl = l; xh = h;
+    return true;
+}
+
+bool lsFromSels3(uint sels, out vec3 xl, out vec3 xh)   // use_black = false
+{
+    int uqr = 0, uqg = 0, uqb = 0, tr = 0, tg = 0, tb = 0;
+    uint wacc = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const uint s = selAt(sels, i);
+        if (s == 3u) continue;
+        wacc += s == 0u ? 0x000004u : (s == 1u ? 0x040000u : 0x010101u);
+        const int ts = s == 0u ? 0 : (s == 1u ? 2 : 1);
+        uqr += ts * pr[i]; uqg += ts * pg[i]; uqb += ts * pb[i];
+        tr += pr[i]; tg += pg[i]; tb += pb[i];
+    }
+    const int q10r = tr * 2 - uqr, q10g = tg * 2 - uqg, q10b = tb * 2 - uqb;
+    precise float z00 = float((wacc >> 16) & 255u), z10 = float((wacc >> 8) & 255u), z11 = float(wacc & 255u), z01 = z10;
+    precise float det = z00 * z11 - z01 * z10;
+    xl = vec3(0.0); xh = vec3(0.0);
+    if (abs(det) < 1e-8) return false;
+    det = divRN(K(2u), det);
+    precise float iz00 = z11 * det, iz01 = -z01 * det, iz10 = -z10 * det, iz11 = z00 * det;
+    precise vec3 l, h;
+    l.x = iz00 * float(uqr) + iz01 * float(q10r); h.x = iz10 * float(uqr) + iz11 * float(q10r);
+    l.y = iz00 * float(uqg) + iz01 * float(q10g); h.y = iz10 * float(uqg) + iz11 * float(q10g);
+    l.z = iz00 * float(uqb) + iz01 * float(q10b); h.z = iz10 * float(uqb) + iz11 * float(q10b);
+    xl = l; xh = h;
+    return true;
+}
+
+// least squares for total ordering s (sums over pixels sorted along the axis)
+void lsOrder4(uint s, int tr, int tg, int tb, uint rs[17], uint gs[17], uint bs[17], out vec3 xl, out vec3 xh)
+{
+    precise float iz00 = TF(O_SF4 + s * 3u), iz10 = TF(O_SF4 + s * 3u + 1u), iz11 = TF(O_SF4 + s * 3u + 2u), iz01 = iz10;
+    const uint f1 = ord4(s, 0u), f2 = f1 + ord4(s, 1u), f3 = f2 + ord4(s, 2u);
+    const uint ur = (rs[f2] - rs[f1]) + (rs[f3] - rs[f2]) * 2u + (rs[16] - rs[f3]) * 3u;
+    const uint ug = (gs[f2] - gs[f1]) + (gs[f3] - gs[f2]) * 2u + (gs[16] - gs[f3]) * 3u;
+    const uint ub = (bs[f2] - bs[f1]) + (bs[f3] - bs[f2]) * 2u + (bs[16] - bs[f3]) * 3u;
+    precise float qr = float(uint(tr * 3) - ur), qg = float(uint(tg * 3) - ug), qb = float(uint(tb * 3) - ub);
+    precise vec3 l, h;
+    l.x = iz00 * float(ur) + iz01 * qr; h.x = iz10 * float(ur) + iz11 * qr;
+    l.y = iz00 * float(ug) + iz01 * qg; h.y = iz10 * float(ug) + iz11 * qg;
+    l.z = iz00 * float(ub) + iz01 * qb; h.z = iz10 * float(ub) + iz11 * qb;
+    xl = l; xh = h;
+}
+
+void lsOrder3(uint s, int tr, int tg, int tb, uint rs[17], uint gs[17], uint bs[17], out vec3 xl, out vec3 xh)
+{
+    precise float iz00 = TF(O_SF3 + s * 3u), iz10 = TF(O_SF3 + s * 3u + 1u), iz11 = TF(O_SF3 + s * 3u + 2u), iz01 = iz10;
+    const uint f1 = ord3(s, 0u), f2 = f1 + ord3(s, 2u);
+    const uint ur = (rs[16] - rs[f2]) * 2u + (rs[f2] - rs[f1]);
+    const uint ug = (gs[16] - gs[f2]) * 2u + (gs[f2] - gs[f1]);
+    const uint ub = (bs[16] - bs[f2]) * 2u + (bs[f2] - bs[f1]);
+    precise float qr = float(uint(tr * 2) - ur), qg = float(uint(tg * 2) - ug), qb = float(uint(tb * 2) - ub);
+    precise vec3 l, h;
+    l.x = iz00 * float(ur) + iz01 * qr; h.x = iz10 * float(ur) + iz11 * qr;
+    l.y = iz00 * float(ug) + iz01 * qg; h.y = iz10 * float(ug) + iz11 * qg;
+    l.z = iz00 * float(ub) + iz01 * qb; h.z = iz10 * float(ub) + iz11 * qb;
+    xl = l; xh = h;
+}
+
+// pixels sorted along (ar, ag, ab) -> prefix sums (rgbcx: dots with the index in the low 4 bits, std::sort)
+void sortedSums(int ar, int ag, int ab, int tr, int tg, int tb, out uint rs[17], out uint gs[17], out uint bs[17])
+{
+    int dots[16];
+    for (int i = 0; i < 16; ++i) {
+        const int d = 0x1000000 + (pr[i] * ar + pg[i] * ag + pb[i] * ab);
+        dots[i] = (d << 4) + i;
+    }
+    for (int i = 1; i < 16; ++i) {           // keys are unique: any sort gives the same order
+        const int v = dots[i];
+        int j = i - 1;
+        while (j >= 0 && dots[j] > v) { dots[j + 1] = dots[j]; --j; }
+        dots[j + 1] = v;
+    }
+    uint r = 0u, g = 0u, b = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const int p = dots[i] & 15;
+        rs[i] = r; gs[i] = g; bs[i] = b;
+        r += uint(pr[p]); g += uint(pg[p]); b += uint(pb[p]);
+    }
+    rs[16] = uint(tr); gs[16] = uint(tg); bs[16] = uint(tb);
+}
+
+void pickInitial(uint flags, bool gray, int minr, int ming, int minb, int maxr, int maxg, int maxb,
+                 int avgr, int avgg, int avgb, out int lr, out int lg, out int lb, out int hr, out int hg, out int hb)
+{
+    if (gray) {
+        const int fr = pr[0];
+        if ((maxr - minr) < 2) { lr = to5(fr); lb = lr; hr = lr; hb = lr; lg = to6(fr); hg = lg; }
+        else { lr = to5(minr); lb = lr; lg = to6(minr); hr = to5(maxr); hb = hr; hg = to6(maxr); }
+        return;
+    }
+    if ((flags & F_BOUNDING_BOX) != 0u) {     // (2DLS / integer bounding box: not used by levels 5 / 10 / 18)
+        const float k255 = K(0u);
+        precise vec3 l = vec3(float(minr) * k255, float(ming) * k255, float(minb) * k255);
+        precise vec3 h = vec3(float(maxr) * k255, float(maxg) * k255, float(maxb) * k255);
+        const float bias = K(3u), k16 = K(5u);
+        precise float ir = ((h.x - l.x) - bias) * k16, ig = ((h.y - l.y) - bias) * k16, ib = ((h.z - l.z) - bias) * k16;
+        precise float lx = l.x + ir, ly = l.y + ig, lz = l.z + ib, hx = h.x - ir, hy = h.y - ig, hz = h.z - ib;
+        l = vec3(lx < 0.0 ? 0.0 : (lx > 1.0 ? 1.0 : lx), ly < 0.0 ? 0.0 : (ly > 1.0 ? 1.0 : ly), lz < 0.0 ? 0.0 : (lz > 1.0 ? 1.0 : lz));
+        h = vec3(hx < 0.0 ? 0.0 : (hx > 1.0 ? 1.0 : hx), hy < 0.0 ? 0.0 : (hy > 1.0 ? 1.0 : hy), hz < 0.0 ? 0.0 : (hz > 1.0 ? 1.0 : hz));
+        int cxz = 0, cyz = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int r = pr[i] - avgr, g = pg[i] - avgg, b = pb[i] - avgb;
+            cxz += r * b; cyz += g * b;
+        }
+        if (cxz < 0) { const float t = l.x; l.x = h.x; h.x = t; }
+        if (cyz < 0) { const float t = l.y; l.y = h.y; h.y = t; }
+        roundTo565(l, h, lr, lg, lb, hr, hg, hb);
+        return;
+    }
+    // two colours along the principal axis
+    int icov[6] = int[6](0, 0, 0, 0, 0, 0);
+    for (int i = 0; i < 16; ++i) {
+        const int r = pr[i] - avgr, g = pg[i] - avgg, b = pb[i] - avgb;
+        icov[0] += r * r; icov[1] += r * g; icov[2] += r * b; icov[3] += g * g; icov[4] += g * b; icov[5] += b * b;
+    }
+    int sr = 306, sg = 601, sb = 117;
+    precise float xr = float(maxr - minr), xg = float(maxg - ming), xb = float(maxb - minb);
+    if (icov[2] < 0) xr = -xr;
+    if (icov[4] < 0) xg = -xg;
+    precise float cov[6];
+    const float k255 = K(0u);
+    for (int i = 0; i < 6; ++i) cov[i] = float(icov[i]) * k255;
+    const int iters = (flags & F_6POWER) != 0u ? 6 : 4;
+    for (int it = 0; it < iters; ++it) {
+        precise float r = xr * cov[0] + xg * cov[1] + xb * cov[2];
+        precise float g = xr * cov[1] + xg * cov[3] + xb * cov[4];
+        precise float b = xr * cov[2] + xg * cov[4] + xb * cov[5];
+        xr = r; xg = g; xb = b;
+    }
+    precise float k = max(max(abs(xr), abs(xg)), abs(xb));
+    if (k >= 2.0) {
+        const float m = divRN(2048.0, k);
+        precise float a = xr * m, b = xg * m, c = xb * m;
+        sr = int(a); sg = int(b); sb = int(c);
+    }
+    sr = int(uint(sr) << 4u); sg = int(uint(sg) << 4u); sb = int(uint(sb) << 4u);
+    int lo = 2147483647, hi = -2147483647 - 1;
+    for (int i = 0; i < 16; ++i) {
+        const int d = ((pr[i] * sr + pg[i] * sg + pb[i] * sb) & ~0xF) + i;
+        lo = min(lo, d); hi = max(hi, d);
+    }
+    const int lc = lo & 15, hc = hi & 15;
+    lr = to5(pr[lc]); lg = to6(pg[lc]); lb = to5(pb[lc]);
+    hr = to5(pr[hc]); hg = to6(pg[hc]); hb = to5(pb[hc]);
+}
+
+uint pack565(int r, int g, int b) { return uint(b) | (uint(g) << 5) | (uint(r) << 11); }
+
+uvec2 encode4(int lr, int lg, int lb, int hr, int hg, int hb, uint sels)
+{
+    uint lc = pack565(lr, lg, lb), hc = pack565(hr, hg, hb);
+    if (lc == hc) {
+        uint mask = 0u;
+        if (hc > 0u) hc--;
+        else { hc = 0u; lc = 1u; mask = 0x55u; }
+        return uvec2(lc | (hc << 16), mask * 0x01010101u);
+    }
+    uint inv = 0u;
+    if (lc < hc) { const uint t = lc; lc = hc; hc = t; inv = 0x55555555u; }
+    uint packed = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const uint s = selAt(sels, i);
+        const uint t = s == 0u ? 0u : (s == 1u ? 2u : (s == 2u ? 3u : 1u));
+        packed |= t << uint(2 * i);
+    }
+    return uvec2(lc | (hc << 16), packed ^ inv);
+}
+
+uvec2 encode3(int lr, int lg, int lb, int hr, int hg, int hb, uint sels)
+{
+    uint lc = pack565(lr, lg, lb), hc = pack565(hr, hg, hb);
+    bool inv = false;
+    if (lc > hc) { const uint t = lc; lc = hc; hc = t; inv = true; }
+    uint packed = 0u;
+    for (int i = 0; i < 16; ++i) {
+        const uint s = selAt(sels, i);
+        packed |= (inv ? (s == 0u ? 1u : (s == 1u ? 0u : s)) : s) << uint(2 * i);
+    }
+    return uvec2(lc | (hc << 16), packed);
+}
+
+uvec2 solidBlock(int fr, int fg, int fb, bool allow3)
+{
+    uint mask = 0xAAu;
+    int max16 = -1, min16 = 0;
+    if (allow3) {
+        const uint err4 = mE(0u, fr) + mE(1u, fg) + mE(0u, fb);
+        const uint err3 = mE(2u, fr) + mE(3u, fg) + mE(2u, fb);
+        if (err3 < err4) {
+            max16 = int((mHi(2u, fr) << 11) | (mHi(3u, fg) << 5) | mHi(2u, fb));
+            min16 = int((mLo(2u, fr) << 11) | (mLo(3u, fg) << 5) | mLo(2u, fb));
+            if (max16 > min16) { const int t = max16; max16 = min16; min16 = t; }
+        }
+    }
+    if (max16 == -1) {
+        max16 = int((mHi(0u, fr) << 11) | (mHi(1u, fg) << 5) | mHi(0u, fb));
+        min16 = int((mLo(0u, fr) << 11) | (mLo(1u, fg) << 5) | mLo(0u, fb));
+        if (min16 == max16) {
+            mask = 0u;
+            if (min16 > 0) min16--;
+            else { max16 = 1; min16 = 0; mask = 0x55u; }
+        }
+        if (max16 < min16) { const int t = max16; max16 = min16; min16 = t; mask ^= 0x55u; }
+    }
+    return uvec2(uint(max16) | (uint(min16) << 16), mask * 0x01010101u);
+}
+
+// rgbcx encode_bc1(pDst, pPixels, flags, total_orderings_to_try, total_orderings_to_try3)
+uvec2 encodeBC1(uint flags, uint orderings4, uint orderings3)
+{
+    const int fr = pr[0], fg = pg[0], fb = pb[0];
+    int j;
+    for (j = 15; j >= 1; --j)
+        if (pr[j] != fr || pg[j] != fg || pb[j] != fb) break;
+    if (j == 0) return solidBlock(fr, fg, fb, (flags & F_3COLOR) != 0u);
+
+    int tr = fr, tg = fg, tb = fb, maxr = fr, maxg = fg, maxb = fb, minr = fr, ming = fg, minb = fb;
+    bool gray = (fr == fg) && (fr == fb);
+    for (int i = 1; i < 16; ++i) {
+        const int r = pr[i], g = pg[i], b = pb[i];
+        gray = gray && ((r == g) && (r == b));
+        maxr = max(maxr, r); maxg = max(maxg, g); maxb = max(maxb, b);
+        minr = min(minr, r); ming = min(ming, g); minb = min(minb, b);
+        tr += r; tg += g; tb += b;
+    }
+    const int avgr = (tr + 8) >> 4, avgg = (tg + 8) >> 4, avgb = (tb + 8) >> 4;
+
+    bool is3 = false;
+    uint sels = 0u;
+    int lr = 0, lg = 0, lb = 0, hr = 0, hg = 0, hb = 0;
+    int olr = 0, olg = 0, olb = 0, ohr = 0, ohg = 0, ohb = 0;
+    const bool needsErr = (flags & (F_TOTAL_ORDERINGS | F_3COLOR | F_FULL_MSE | ROUNDS_MASK)) != 0u;
+    uint curErr = 0xffffffffu;
+    const uint lsPasses = (flags & F_TWO_LS) != 0u ? 2u : 1u;
+
+    if (!needsErr) {
+        pickInitial(flags, gray, minr, ming, minb, maxr, maxg, maxb, avgr, avgg, avgb, lr, lg, lb, hr, hg, hb);
+        olr = lr; olg = lg; olb = lb; ohr = hr; ohg = hg; ohb = hb;
+        sels = findSels4NoErr(lr, lg, lb, hr, hg, hb);
+        for (uint p = 0u; p < lsPasses; ++p) {
+            int a, b, c, d, e, f;   // trial lr lg lb hr hg hb
+            vec3 xl, xh;
+            if (!lsFromSels4(sels, tr, tg, tb, xl, xh)) {
+                a = int(mHi(0u, avgr)); b = int(mHi(1u, avgg)); c = int(mHi(0u, avgb));
+                d = int(mLo(0u, avgr)); e = int(mLo(1u, avgg)); f = int(mLo(0u, avgb));
+            } else {
+                roundTo565(xl, xh, d, e, f, a, b, c);   // (rgbcx: xl -> the trial "h" endpoints)
+            }
+            if (lr == a && lg == b && lb == c && hr == d && hg == e && hb == f) break;
+            sels = findSels4NoErr(a, b, c, d, e, f);
+            lr = a; lg = b; lb = c; hr = d; hg = e; hb = f;
+        }
+    } else {
+        const uint rounds = (flags & F_TRY_ALL_INITIAL) != 0u ? 2u : 1u;
+        for (uint round = 0u; round < rounds; ++round) {
+            uint mflags = flags;
+            if (round == 1u) { mflags &= ~(F_2DLS | F_BOUNDING_BOX); mflags |= F_BOUNDING_BOX; }
+            int rlr, rlg, rlb, rhr, rhg, rhb;
+            pickInitial(mflags, gray, minr, ming, minb, maxr, maxg, maxb, avgr, avgg, avgb, rlr, rlg, rlb, rhr, rhg, rhb);
+            const int orl = rlr, org = rlg, orb = rlb, ohr2 = rhr, ohg2 = rhg, ohb2 = rhb;
+            uint rsels;
+            uint rerr = findSels4(flags, rlr, rlg, rlb, rhr, rhg, rhb, rsels);
+            for (uint p = 0u; p < lsPasses; ++p) {
+                int a, b, c, d, e, f;
+                vec3 xl, xh;
+                if (!lsFromSels4(rsels, tr, tg, tb, xl, xh)) {
+                    a = int(mHi(0u, avgr)); b = int(mHi(1u, avgg)); c = int(mHi(0u, avgb));
+                    d = int(mLo(0u, avgr)); e = int(mLo(1u, avgg)); f = int(mLo(0u, avgb));
+                } else {
+                    roundTo565(xl, xh, d, e, f, a, b, c);
+                }
+                if (rlr == a && rlg == b && rlb == c && rhr == d && rhg == e && rhb == f) break;
+                uint tsels;
+                const uint terr = findSels4(flags, a, b, c, d, e, f, tsels);
+                if (terr < rerr) {
+                    rlr = a; rlg = b; rlb = c; rhr = d; rhg = e; rhb = f;
+                    rerr = terr; rsels = tsels;
+                } else break;
+            }
+            if (rerr <= curErr) {
+                curErr = rerr;
+                lr = rlr; lg = rlg; lb = rlb; hr = rhr; hg = rhg; hb = rhb;
+                olr = orl; olg = org; olb = orb; ohr = ohr2; ohg = ohg2; ohb = ohb2;
+                sels = rsels;
+            }
+        }
+    }
+
+    if (curErr != 0u && (flags & F_TOTAL_ORDERINGS) != 0u) {
+        const uint iters = (flags & F_ITERATIVE) != 0u ? 2u : 1u;
+        for (uint it = 0u; it < iters; ++it) {
+            const uint origErr = curErr;
+            uint h[4] = uint[4](0u, 0u, 0u, 0u);
+            for (int i = 0; i < 16; ++i) h[selAt(sels, i)]++;
+            uint oidx;
+            if (h[0] == 16u) oidx = TOTAL_ORDER_4_0_16;
+            else if (h[1] == 16u) oidx = TOTAL_ORDER_4_1_16;
+            else if (h[2] == 16u) oidx = TOTAL_ORDER_4_2_16;
+            else if (h[3] == 16u) oidx = TOTAL_ORDER_4_3_16;
+            else oidx = T(O_HASH4 + (h[0] | (h[1] << 4) | (h[2] << 8)));
+            const int r0 = (lr << 3) | (lr >> 2), g0 = (lg << 2) | (lg >> 4), b0 = (lb << 3) | (lb >> 2);
+            const int r3 = (hr << 3) | (hr >> 2), g3 = (hg << 2) | (hg >> 4), b3 = (hb << 3) | (hb >> 2);
+            uint rs[17], gs[17], bs[17];
+            sortedSums(r3 - r0, g3 - g0, b3 - b0, tr, tg, tb, rs, gs, bs);
+            const uint qTotal = clamp(orderings4, 1u, 128u);
+            for (uint q = 0u; q < qTotal; ++q) {
+                const uint s = best4(oidx, q);
+                int a, b, c, d, e, f;
+                if (s == TOTAL_ORDER_4_0_16 || s == TOTAL_ORDER_4_1_16 || s == TOTAL_ORDER_4_2_16 || s == TOTAL_ORDER_4_3_16) {
+                    a = int(mHi(0u, avgr)); b = int(mHi(1u, avgg)); c = int(mHi(0u, avgb));
+                    d = int(mLo(0u, avgr)); e = int(mLo(1u, avgg)); f = int(mLo(0u, avgb));
+                } else {
+                    vec3 xl, xh;
+                    lsOrder4(s, tr, tg, tb, rs, gs, bs, xl, xh);
+                    roundTo565(xl, xh, d, e, f, a, b, c);
+                }
+                uint tsels;
+                const uint terr = findSels4(flags, a, b, c, d, e, f, tsels);
+                if (terr < curErr) {
+                    curErr = terr;
+                    lr = a; lg = b; lb = c; hr = d; hg = e; hb = f;
+                    sels = tsels;
+                }
+            }
+            if (curErr == 0u || curErr == origErr) break;
+        }
+    }
+
+    if ((flags & F_3COLOR) != 0u && curErr != 0u) {
+        // try_3color_block, from the initial (pick_initial) endpoints
+        int clr = olr, clg = olg, clb = olb, chr = ohr, chg = ohg, chb = ohb;
+        uint csels;
+        uint cerr = findSels3(false, clr, clg, clb, chr, chg, chb, csels);
+        if (cerr != 0u) {
+            for (uint p = 0u; p < lsPasses; ++p) {
+                int a, b, c, d, e, f;
+                vec3 xl, xh;
+                if (!lsFromSels3(csels, xl, xh)) {
+                    a = int(mHi(2u, avgr)); b = int(mHi(3u, avgg)); c = int(mHi(2u, avgb));
+                    d = int(mLo(2u, avgr)); e = int(mLo(3u, avgg)); f = int(mLo(2u, avgb));
+                } else {
+                    roundTo565(xl, xh, d, e, f, a, b, c);
+                }
+                if (clr == a && clg == b && clb == c && chr == d && chg == e && chb == f) break;
+                uint tsels;
+                const uint terr = findSels3(false, a, b, c, d, e, f, tsels);
+                if (terr < cerr) {
+                    cerr = terr; clr = a; clg = b; clb = c; chr = d; chg = e; chb = f; csels = tsels;
+                } else break;
+            }
+        }
+        if (cerr != 0u && (flags & F_TOTAL_ORDERINGS) != 0u && orderings3 != 0u) {
+            uint h[3] = uint[3](0u, 0u, 0u);
+            for (int i = 0; i < 16; ++i) h[selAt(csels, i)]++;
+            uint oidx;
+            if (h[0] == 16u) oidx = TOTAL_ORDER_3_0_16;
+            else if (h[1] == 16u) oidx = TOTAL_ORDER_3_1_16;
+            else if (h[2] == 16u) oidx = TOTAL_ORDER_3_2_16;
+            else oidx = T(O_HASH3 + (h[0] | (h[1] << 4)));
+            const int r0 = (clr << 3) | (clr >> 2), g0 = (clg << 2) | (clg >> 4), b0 = (clb << 3) | (clb >> 2);
+            const int r3 = (chr << 3) | (chr >> 2), g3 = (chg << 2) | (chg >> 4), b3 = (chb << 3) | (chb >> 2);
+            uint rs[17], gs[17], bs[17];
+            sortedSums(r3 - r0, g3 - g0, b3 - b0, tr, tg, tb, rs, gs, bs);
+            const uint qTotal = min(orderings3, 32u);
+            for (uint q = 0u; q < qTotal; ++q) {
+                const uint s = best3(oidx, q);
+                int a, b, c, d, e, f;
+                if (s == TOTAL_ORDER_3_0_16 || s == TOTAL_ORDER_3_1_16 || s == TOTAL_ORDER_3_2_16) {
+                    a = int(mHi(2u, avgr)); b = int(mHi(3u, avgg)); c = int(mHi(2u, avgb));
+                    d = int(mLo(2u, avgr)); e = int(mLo(3u, avgg)); f = int(mLo(2u, avgb));
+                } else {
+                    vec3 xl, xh;
+                    lsOrder3(s, tr, tg, tb, rs, gs, bs, xl, xh);
+                    roundTo565(xl, xh, d, e, f, a, b, c);
+                }
+                uint tsels;
+                const uint terr = findSels3(false, a, b, c, d, e, f, tsels);
+                if (terr < cerr) {
+                    cerr = terr; clr = a; clg = b; clb = c; chr = d; chg = e; chb = f; csels = tsels;
+                }
+            }
+        }
+        if (cerr < curErr) {
+            is3 = true;
+            lr = clr; lg = clg; lb = clb; hr = chr; hg = chg; hb = chb; sels = csels;
+            curErr = cerr;
+        }
+    }
+
+    const int rounds = int((flags & ROUNDS_MASK) >> ROUNDS_SHIFT);
+    if (rounds != 0 && curErr != 0u) {
+        // encode_bc1_endpoint_search (icbc's high quality mode)
+        int prevImp = 0, forbidden = -1;
+        for (int i = 0; i < rounds; ++i) {
+            if (forbidden == (i & 31)) continue;
+            const int v = i & 15;
+            // s_adjacent_voxels: delta and the opposite direction
+            const ivec4 tabv[16] = ivec4[16](ivec4(1,0,0,3), ivec4(0,1,0,4), ivec4(0,0,1,5), ivec4(-1,0,0,0),
+                                             ivec4(0,-1,0,1), ivec4(0,0,-1,2), ivec4(1,1,0,9), ivec4(1,0,1,10),
+                                             ivec4(0,1,1,11), ivec4(-1,-1,0,6), ivec4(-1,0,-1,7), ivec4(0,-1,-1,8),
+                                             ivec4(-1,1,0,13), ivec4(1,-1,0,12), ivec4(0,-1,1,15), ivec4(0,1,-1,14));
+            const ivec4 dv = tabv[v];
+            int a = lr, b = lg, c = lb, d = hr, e = hg, f = hb;
+            if (((i >> 4) & 1) != 0) { a = clamp(a + dv.x, 0, 31); b = clamp(b + dv.y, 0, 63); c = clamp(c + dv.z, 0, 31); }
+            else { d = clamp(d + dv.x, 0, 31); e = clamp(e + dv.y, 0, 63); f = clamp(f + dv.z, 0, 31); }
+            uint tsels, terr;
+            if (is3) terr = findSels3(false, a, b, c, d, e, f, tsels);
+            else terr = findSels4(flags, a, b, c, d, e, f, tsels);
+            if (terr < curErr) {
+                curErr = terr;
+                forbidden = dv.w | (i & 16);
+                lr = a; lg = b; lb = c; hr = d; hg = e; hb = f;
+                sels = tsels;
+                prevImp = i;
+            }
+            if (i - prevImp > 32) break;
+        }
+    }
+
+    return is3 ? encode3(lr, lg, lb, hr, hg, hb, sels) : encode4(lr, lg, lb, hr, hg, hb, sels);
+}
+
+// ---- alpha: BC4 (as encodeY in hapq_encode.comp = rgbcx encode_bc4_hq, all modes) ----------------
+uint bc4Val(uint l, uint h, uint j)
+{
+    if (l > h) {
+        if (j == 0u) return l;
+        if (j == 1u) return h;
+        return (l * (8u - j) + h * (j - 1u)) / 7u;
+    }
+    if (j == 0u) return l;
+    if (j == 1u) return h;
+    if (j == 6u) return 0u;
+    if (j == 7u) return 255u;
+    return (l * (6u - j) + h * (j - 1u)) / 5u;
+}
+
+uvec2 encodeBC4(uint rad)
+{
+    uint mn = 255u, mx = 0u;
+    for (int i = 0; i < 16; ++i) { mn = min(mn, uint(pa[i])); mx = max(mx, uint(pa[i])); }
+    if (mn == mx) return uvec2(mn | (mn << 8), 0u);
+    uint bestErr = 0xffffffffu;
+    uvec2 best = uvec2(0u);
+    for (uint mode = 0u; mode < 2u; ++mode) {
+        for (int lo = -int(rad); lo <= int(rad); ++lo) {
+            for (int hi = -int(rad); hi <= int(rad); ++hi) {
+                uint e0 = uint(clamp(int(mx) + hi, 0, 255)), e1 = uint(clamp(int(mn) + lo, 0, 255));
+                if (e0 == e1) continue;
+                const bool six = e0 <= e1;
+                if ((mode == 0u && six) || (mode == 1u && !six)) { const uint t = e0; e0 = e1; e1 = t; }
+                uint vals[8];
+                for (uint k = 0u; k < 8u; ++k) vals[k] = bc4Val(e0, e1, k);
+                uint err = 0u, s0 = 0u, s1 = 0u;
+                for (int i = 0; i < 16; ++i) {
+                    uint bi = 0u, be = 0xffffffffu;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        const int d = int(vals[k]) - pa[i];
+                        const uint e = uint(d * d);
+                        if (e < be) { be = e; bi = k; }
+                    }
+                    err += be;
+                    const uint bit = uint(i) * 3u;
+                    if (bit < 32u) { s0 |= bi << bit; if (bit > 29u) s1 |= bi >> (32u - bit); }
+                    else s1 |= bi << (bit - 32u);
+                }
+                if (err < bestErr) {
+                    bestErr = err;
+                    best = uvec2(e0 | (e1 << 8) | ((s0 & 0xffffu) << 16), (s0 >> 16) | (s1 << 16));
+                }
+            }
+        }
+    }
+    return best;
+}
+
+void main()
+{
+    const uint blk = pc.startBlock + gl_GlobalInvocationID.x;
+    if (blk >= pc.numBlocks) return;
+    const uint by = blk / pc.blocksX, bx = blk - by * pc.blocksX;
+    for (int i = 0; i < 16; ++i) {
+        const uint p = px[(by * 4u + uint(i >> 2)) * pc.width + bx * 4u + uint(i & 3)];
+        pr[i] = int(p & 255u); pg[i] = int((p >> 8) & 255u); pb[i] = int((p >> 16) & 255u); pa[i] = int(p >> 24);
+    }
+    const uvec2 c = encodeBC1(pc.flags, pc.orderings & 0xffffu, pc.orderings >> 16);
+    if (pc.alpha == 0u) {
+        outw[blk * 2u] = c.x;
+        outw[blk * 2u + 1u] = c.y;
+    } else {
+        const uvec2 a = encodeBC4(pc.alpha >> 8);
+        outw[blk * 4u] = a.x;
+        outw[blk * 4u + 1u] = a.y;
+        outw[blk * 4u + 2u] = c.x;
+        outw[blk * 4u + 3u] = c.y;
+    }
+}

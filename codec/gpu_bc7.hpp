@@ -11,6 +11,7 @@
 // refine the winner together. Its output is not bit-identical to the CPU's; on the test pictures it
 // is more accurate than the CPU's Fast setting. PPHAP_GPU_DEVICE=<part of the name> picks a GPU.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -67,6 +68,18 @@ bool tryEncode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
 // GPU is busy. False also when no GPU can do Hap Q (it needs 64-bit float support).
 bool encodeHapQ(const uint8_t* rgba, int w, int h, uint8_t* blocksOut, int effort, int yRad, bool wait);
 
+// 1.7.0: a frame as it comes, for the GPU to read directly. data = top-left pixel, stride = bytes per row;
+// argb: bytes A,R,G,B (pphap's decoded frames) instead of R,G,B,A. Any size: the GPU pads to multiples of 4
+// by repeating the last row / column, as the CPU encoders do. A frame that is not padded RGBA no longer
+// needs a converted copy before it goes to the GPU.
+struct Source { const uint8_t* data = nullptr; size_t stride = 0; int w = 0, h = 0; bool argb = false; };
+bool encodeBC7(const Source& src, uint8_t* blocksOut, bool wait);
+bool encodeHapQ(const Source& src, uint8_t* blocksOut, int effort, int yRad, bool wait);
+// 1.7.0: Hap (BC1, 8 bytes a block) or Hap Alpha (BC3 = BC4 alpha + BC1, 16 bytes), the same bytes as the CPU
+// accurate encoder (rgbcx encode_bc1 at level 5 / 10 / 18, encode_bc4_hq for alpha with alphaRad). False when
+// the GPU can't (no 64-bit floats, or another level) or, with wait = false, when every GPU is busy.
+bool encodeDxt(const Source& src, uint8_t* blocksOut, bool alpha, int level, int alphaRad, bool wait);
+
 // frames the GPU has encoded so far (for the summary at the end)
 long long framesEncoded();
 // with several GPUs: frames per GPU, e.g. "GPU 1: 40, GPU 2: 38" (in the order of the description); else ""
@@ -77,7 +90,8 @@ std::string timingReport(double wallSeconds);
 // frame took on the CPU after the GPU had no room. With these, a frame that finds every GPU slot busy waits
 // for one when encoding it on the CPU would hold up the frames behind it (PPHAP_GPU_SPLIT=always: never wait).
 void setPipelineDepth(int frames);
-void noteCpuFrame(bool hapQ, double seconds);
+enum class Work { BC7 = 0, HapQ = 1, Hap = 2, HapAlpha = 3 };
+void noteCpuFrame(Work work, double seconds);
 
 // 3-subset modes (BC7 modes 0 and 2): rarely chosen, about 2x the GPU time. Off by default.
 void setThorough(bool on);
