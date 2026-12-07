@@ -106,9 +106,9 @@ CONFIGURE=(--prefix="$P" --pkg-config=pkg-config --pkg-config-flags=--static
            --extra-libs="-lstdc++ -lm")
 if [ "$TARGET" = win ]; then
   CONFIGURE+=(--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=$HOST- --cc=$CC --cxx=$CXX
-              --enable-w32threads)
+              --enable-w32threads --enable-d3d11va --enable-dxva2)   # 1.7.0: -hwdec (the card's video decoder)
 else
-  CONFIGURE+=(--cc=clang --cxx=clang++)
+  CONFIGURE+=(--cc=clang --cxx=clang++ --enable-videotoolbox)   # 1.7.0: -hwdec
 fi
 if [ "${PPDEC_SLIM:-0}" = 1 ]; then
   echo "   (PPDEC_SLIM=1: test build with the common decoders and filters only)"
@@ -149,7 +149,7 @@ if [ "$TARGET" = win ]; then
   $CC -shared -o "$OUT/ppdecode.dll" "$OBJ"/*.o -L"$P/lib" $LIBS -static -static-libgcc -static-libstdc++ \
       -Wl,--exclude-all-symbols
   $HOST-strip --strip-unneeded "$OUT/ppdecode.dll"
-  EXPORTS=$($HOST-objdump -p "$OUT/ppdecode.dll" | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | grep -o 'pp_decode_[a-z_]*' | sort | tr '\n' ' ')
+  EXPORTS=$($HOST-objdump -p "$OUT/ppdecode.dll" | sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' | grep -o 'pp_decode_[a-z0-9_]*' | sort | tr '\n' ' ')
   DLLS=$($HOST-objdump -p "$OUT/ppdecode.dll" | sed -n 's/^\s*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u | tr '\n' ' ')
   for d in $DLLS; do
     case "$d" in kernel32.dll|user32.dll|advapi32.dll|bcrypt.dll|ole32.dll|oleaut32.dll|shell32.dll|shlwapi.dll|psapi.dll|msvcrt.dll|api-ms-win-*|ws2_32.dll|secur32.dll|gdi32.dll|vfw32.dll|avicap32.dll|crypt32.dll|mfplat.dll|mfuuid.dll|strmiids.dll) ;;
@@ -158,15 +158,15 @@ if [ "$TARGET" = win ]; then
   done
   LIBFILE="$OUT/ppdecode.dll"
 else
-  printf '_pp_decode_run\n_pp_decode_stop\n_pp_decode_version\n' > "$OBJ/exports.txt"
+  printf '_pp_decode_run2\n_pp_decode_release\n_pp_decode_stop\n_pp_decode_version\n' > "$OBJ/exports.txt"
   clang -dynamiclib -o "$OUT/libppdecode.dylib" "$OBJ"/*.o -L"$P/lib" $LIBS -lc++ \
         -Wl,-exported_symbols_list,"$OBJ/exports.txt" -install_name @loader_path/libppdecode.dylib
   strip -x "$OUT/libppdecode.dylib"
-  EXPORTS=$(nm -gU "$OUT/libppdecode.dylib" | grep -o 'pp_decode_[a-z_]*' | sort | tr '\n' ' ')
+  EXPORTS=$(nm -gU "$OUT/libppdecode.dylib" | grep -o 'pp_decode_[a-z0-9_]*' | sort | tr '\n' ' ')
   DLLS=$(otool -L "$OUT/libppdecode.dylib" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')
   LIBFILE="$OUT/libppdecode.dylib"
 fi
-[ "$EXPORTS" = "pp_decode_run pp_decode_stop pp_decode_version " ] || { echo "unexpected exports: $EXPORTS"; exit 1; }
+[ "$EXPORTS" = "pp_decode_release pp_decode_run2 pp_decode_stop pp_decode_version " ] || { echo "unexpected exports: $EXPORTS"; exit 1; }
 
 {
   echo "PixelPress HAP - ppdecode ($(basename "$LIBFILE")): FFmpeg's command-line program as a library, loaded by pphap"

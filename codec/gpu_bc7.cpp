@@ -32,6 +32,16 @@
 namespace gpubc7 {
 namespace {
 
+// 1.7.0: where GPU frames spend their time (PPHAP_TIMING), summed over all frames and GPUs, in ns
+struct GpuTiming {
+    std::atomic<long long> uploadNs{ 0 }, gpuNs{ 0 }, readbackNs{ 0 }, frames{ 0 }, tries{ 0 }, busy{ 0 };
+};
+GpuTiming g_timing;
+inline long long nowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Vulkan entry points, loaded from the driver at run time
 
@@ -401,6 +411,7 @@ private:
     bool run(Slot& s, const Job& job, const uint8_t* rgba, int w, uint32_t bw, uint32_t nBlocks, uint8_t* out)
     {
         const VkDeviceSize pixelBytes = VkDeviceSize(nBlocks) * 64, blockBytes = VkDeviceSize(nBlocks) * 16;
+        const long long t0 = nowNs();
         memcpy(s.upload.mapped, rgba, size_t(pixelBytes));
         if (!s.upload.coherent) {
             VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s.upload.memory, 0, VK_WHOLE_SIZE };
@@ -461,18 +472,24 @@ private:
         si.commandBufferCount = 1;
         si.pCommandBuffers = &c;
         vkResetFences(device_, 1, &s.fence);
+        const long long t1 = nowNs();
         {
             std::lock_guard<std::mutex> lock(queueMutex_);   // a queue is not thread safe
             if (vkQueueSubmit(queue_, 1, &si, s.fence) != VK_SUCCESS) return false;
         }
         // 60 s: far longer than any frame; a lost device returns an error instead of hanging
         if (vkWaitForFences(device_, 1, &s.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000) != VK_SUCCESS) return false;
+        const long long t2 = nowNs();
 
         if (!s.readback.coherent) {
             VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s.readback.memory, 0, VK_WHOLE_SIZE };
             vkInvalidateMappedMemoryRanges(device_, 1, &r);
         }
         memcpy(out, s.readback.mapped, size_t(blockBytes));
+        g_timing.uploadNs += t1 - t0;
+        g_timing.gpuNs += t2 - t1;
+        g_timing.readbackNs += nowNs() - t2;
+        g_timing.frames++;
         return true;
     }
 
@@ -568,6 +585,7 @@ public:
     {
         if (!started_ || w <= 0 || h <= 0 || (w & 3) || (h & 3)) return false;
         const size_t n = devices_.size();
+        g_timing.tries++;
         for (;;) {
             bool anyReady = false;
             const size_t first = next_.fetch_add(1) % n;   // spread frames over equal GPUs
@@ -577,6 +595,7 @@ public:
                 anyReady = true;
                 if (Slot* slot = d.tryAcquire()) return d.encodeIn(slot, job, rgba, w, h, out);
             }
+            if (anyReady && !wait) g_timing.busy++;   // every slot busy: the CPU takes this frame
             if (!anyReady || !wait) return false;
             std::unique_lock<std::mutex> lock(anyFreeMutex_);
             anyFree_.wait_for(lock, std::chrono::milliseconds(50));   // a slot is given back (or re-check)
@@ -799,6 +818,19 @@ bool encode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut)
 long long framesEncoded()
 {
     return g_mode == Mode::Off || !g_ready ? 0 : Gpus::instance().frames();
+}
+
+std::string timingReport(double wallSeconds)
+{
+    const long long f = g_timing.frames, t = g_timing.tries;
+    if (f <= 0) return std::string();
+    char b[512];
+    const double up = g_timing.uploadNs / 1e6 / f, gpu = g_timing.gpuNs / 1e6 / f, rb = g_timing.readbackNs / 1e6 / f;
+    snprintf(b, sizeof(b), "GPU per frame: copy in %.1f ms, on the GPU %.1f ms, copy out %.1f ms; "
+             "on average %.1f frames on the GPU at once; %lld of %lld frames found every GPU slot busy and went to the CPU",
+             up, gpu, rb, wallSeconds > 0 ? (g_timing.uploadNs + g_timing.gpuNs + g_timing.readbackNs) / 1e9 / wallSeconds : 0.0,
+             (long long)g_timing.busy, t);
+    return b;
 }
 
 std::string framesPerGpu()

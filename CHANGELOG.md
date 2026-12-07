@@ -1,5 +1,23 @@
 # PixelPress HAP changelog
 
+## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, timing report
+- **Frames go from ffmpeg's colour conversion to the encoder without being copied.** ppdecode 2 asks
+  ffmpeg for its frames wrapped (`-c:v wrapped_avframe`) instead of copied into packets, and hands pphap
+  a reference to each picture, which goes back to ffmpeg once the encoder has copied it. Two 33 MB copies
+  less per 4K frame. The output stays `-f rawvideo`, so ffmpeg's frame timing is unchanged (constant rate,
+  duplicating or dropping frames as before). Files are identical to 1.5.0 / 1.6.0's.
+- **`-hwdec on`** (or `PPHAP_HWDEC=on`): H.264 / HEVC / VP9 / AV1 sources are decoded by the graphics
+  card's video decoder (D3D11VA on Windows, VideoToolbox on Mac), freeing the CPU for encoding. On Windows
+  it uses the GPU `-gpu` would (the named one, else the strongest), found among the display adapters by
+  name - never just the first adapter. Other sources, or a card that can't, decode on the CPU as before.
+  Off by default until it is shown to give identical files on real cards.
+- **`PPHAP_TIMING=1`**: a report of where an encode waits (for decoded frames, for encoded frames,
+  writing) and, with the GPU, the time per GPU frame and how often every GPU slot was busy - to find
+  what holds 4K Hap Q with the GPU near 47 fps.
+- ppdecode exports `pp_decode_run2` / `pp_decode_release` instead of `pp_decode_run` (pphap 1.6.0 with
+  the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
+  D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).
+
 ## 1.6.0 — not released yet — in-process decoding
 - **pphap decodes in its own process** with the new **ppdecode** library (`ppdecode.dll` /
   `libppdecode.dylib`, next to pphap; `scripts/build-ppdecode.sh`, `tools/ppdecode/`). ppdecode is

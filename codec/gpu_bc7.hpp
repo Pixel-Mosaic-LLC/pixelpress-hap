@@ -71,6 +71,8 @@ bool encodeHapQ(const uint8_t* rgba, int w, int h, uint8_t* blocksOut, int effor
 long long framesEncoded();
 // with several GPUs: frames per GPU, e.g. "GPU 1: 40, GPU 2: 38" (in the order of the description); else ""
 std::string framesPerGpu();
+// 1.7.0 (PPHAP_TIMING): average time per GPU frame and how often every slot was busy; "" if none
+std::string timingReport(double wallSeconds);
 
 // 3-subset modes (BC7 modes 0 and 2): rarely chosen, about 2x the GPU time. Off by default.
 void setThorough(bool on);
