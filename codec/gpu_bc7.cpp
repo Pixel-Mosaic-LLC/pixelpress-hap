@@ -621,6 +621,7 @@ public:
         if (!started_ || w <= 0 || h <= 0 || (w & 3) || (h & 3)) return false;
         const size_t n = devices_.size();
         g_timing.tries++;
+        bool waiting = wait;   // 1.7.0: once a frame waits for the GPU it keeps waiting (counted once)
         for (;;) {
             bool anyReady = false;
             const size_t first = next_.fetch_add(1) % n;   // spread frames over equal GPUs
@@ -632,17 +633,16 @@ public:
             }
             // every slot busy: the CPU takes this frame - unless the CPU is so much slower that it would
             // hold up the frames behind it (1.7.0); then this frame waits for a slot
-            bool waitHere = wait;
-            if (anyReady && !wait) {
+            if (anyReady && !waiting) {
                 if (cpuWouldStall(job.kind == Kind::HapQ ? 1 : 0)) {
-                    waitHere = true;
+                    waiting = true;
                     std::lock_guard<std::mutex> lock(g_split.m);
                     g_split.waited[job.kind == Kind::HapQ ? 1 : 0]++;
                 } else {
                     g_timing.busy++;
                 }
             }
-            if (!anyReady || !waitHere) return false;
+            if (!anyReady || !waiting) return false;
             std::unique_lock<std::mutex> lock(anyFreeMutex_);
             anyFree_.wait_for(lock, std::chrono::milliseconds(50));   // a slot is given back (or re-check)
         }
