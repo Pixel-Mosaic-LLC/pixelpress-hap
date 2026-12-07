@@ -68,6 +68,8 @@ extern "C" {
 #include <libavutil/log.h>
 }
 
+// which test build of a version this is (unreleased versions get several)
+#define PPHAP_BUILD_NOTE "test build of Dec 7 2026, b"
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
@@ -583,7 +585,7 @@ Options parse(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "-help" || a == "--help") { usage(); exit(0); }
-        else if (a == "-version" || a == "--version") { printf("pphap %s\n", PPHAP_VERSION); exit(0); }
+        else if (a == "-version" || a == "--version") { printf("pphap %s (%s)\n", PPHAP_VERSION, PPHAP_BUILD_NOTE); exit(0); }
         else if (a == "-list_gpus") { exit(listGpus()); }
         else if (a == "-i") { o.input = need(i); seenInput = true; }
         else if (a == "-f") { if (seenInput) fAfter = need(i); else o.inFormat = need(i); }
