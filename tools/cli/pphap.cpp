@@ -436,9 +436,10 @@ void usage()
 "  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
 "                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
 "                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
-"  -hwdec on|off        1.7.0: decode H.264 / HEVC / VP9 / AV1 sources with the graphics card's video decoder\n"
+"  -hwdec on|off|auto   1.7.0: decode H.264 / HEVC / VP9 / AV1 sources with the graphics card's video decoder\n"
 "                       (the GPU -gpu would use; exact, so the files don't change). Needs ppdecode; other\n"
-"                       sources, or a card that can't, are decoded on the CPU. Default: PPHAP_HWDEC, else off\n"
+"                       sources, or a card that can't, are decoded on the CPU. Default: PPHAP_HWDEC, else auto\n"
+"                       (on when -gpu encodes Hap, Hap Alpha or Hap Q; off for Hap R and without -gpu)\n"
 "  -list_gpus           list the Vulkan GPUs, one per line: index<TAB>name<TAB>video memory MB<TAB>\n"
 "                       kind<TAB>usable (yes/no)<TAB>default (yes/no)<TAB>note; then exit\n"
 "  -compressor snappy|gdeflate  second-stage compression. snappy (default): standard Hap, plays\n"
@@ -616,7 +617,7 @@ Options parse(int argc, char** argv)
         else if (a == "-gpu_device" || a == "-gpu_devices") o.gpuDevice = need(i);
         else if (a == "-hwdec") {
             o.hwdec = need(i);
-            if (o.hwdec != "on" && o.hwdec != "off") die("-hwdec takes on or off");
+            if (o.hwdec != "on" && o.hwdec != "off" && o.hwdec != "auto") die("-hwdec takes on, off or auto");
         }
         else if (a == "-compressor") o.compressor = need(i);
         else if (a == "-gdeflate_level") o.gdLevel = atoi(need(i).c_str());
@@ -1065,7 +1066,17 @@ struct InProcessDecoder {
 static std::vector<std::string> hwDecodeArgs(const Options& o)
 {
     std::string mode = o.hwdec;
-    if (mode.empty()) { const char* e = getenv("PPHAP_HWDEC"); mode = e && *e ? e : "off"; }
+    if (mode.empty()) { const char* e = getenv("PPHAP_HWDEC"); mode = e && *e ? e : "auto"; }
+    if (mode == "auto") {
+        // 1.7.0 (after kit 27): on when the GPU encodes Hap, Hap Alpha or Hap Q - their GPU encoders leave the
+        // CPU's decoding as the limit, and decoding on the card was 10-15% faster with identical files. Not for
+        // Hap R (its encoder keeps the GPU busy; decoding there too was slower) or without the GPU.
+        std::string g = o.gpu;
+        if (g.empty()) { const char* e = getenv("PPHAP_GPU"); g = e && *e ? e : "off"; }
+        const bool gpuOn = (g == "on" || g == "1" || g == "yes" || g == "auto" || g == "force") && o.engine != "legacy";
+        const bool fastGpuCodec = o.codec == "hap" || o.codec == "hap_alpha" || o.codec == "hap_q" || o.codec == "hap_q_alpha";
+        mode = gpuOn && fastGpuCodec ? "on" : "off";
+    }
     if (mode != "on" && mode != "1") return {};
 #if defined(__APPLE__)
     return { "-hwaccel", "videotoolbox" };
@@ -1886,14 +1897,14 @@ int main(int argc, char** argv)
 
     // 1.7.0 (after kit 26): CPU help measured, not estimated. Frames that find every GPU slot busy go to the
     // CPU or wait for the GPU; which is faster depends on everything else the cores do (decoding, copies,
-    // compression). So: frames 0-111 GPU only, 112-223 with the CPU helping; the write rate over frames 40-87
-    // and 176-223 (each window fully inside its phase, with every frame in progress from the same phase)
-    // decides, and the faster stays for the rest. Clips under 260 frames stay GPU only.
-    const int kTrialB = 112, kTrialEnd = 224, kWinA0 = 39, kWinA1 = 87, kWinB0 = 175, kWinB1 = 223;
+    // compression). So: frames 0-111 GPU only, 112-175 with the CPU helping (kept short: on a laptop it is slower); the
+    // write rate over frames 40-87 and 136-175 (each window fully inside its phase, with every frame in progress from the same phase)
+    // decides, and the faster stays for the rest. Clips under 200 frames stay GPU only.
+    const int kTrialB = 112, kTrialEnd = 176, kWinA0 = 39, kWinA1 = 87, kWinB0 = 135, kWinB1 = 175;
     const char* splitEnv = getenv("PPHAP_GPU_SPLIT");
     const bool gpuOnlyEnv = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
     const bool splitTrial = gpubc7::mode() != gpubc7::Mode::Off && !gpuOnlyEnv && !(splitEnv && *splitEnv) &&
-                            (src->totalFrames < 0 || src->totalFrames >= 260) && (o.maxFrames < 0 || o.maxFrames >= 260);
+                            (src->totalFrames < 0 || src->totalFrames >= 200) && (o.maxFrames < 0 || o.maxFrames >= 200);
     std::vector<double> writeTimes;           // seconds since start, frames 0 .. kTrialEnd - 1 (writer thread)
     std::atomic<bool> splitDecided{ false };
     double trialFpsA = 0, trialFpsB = 0;

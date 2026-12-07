@@ -45,6 +45,18 @@
 - The copy of each frame into the GPU's upload buffer runs on all cores.
 - Hap R: `PPHAP_GPU_BC7_BLOCKS=2|4|8` blocks per workgroup (same output; more threads in flight on GPUs that
   cap the workgroups per multiprocessor), for testing before it becomes the default.
+- **After kit 27:** Hap R uses 8 blocks per workgroup by default (shader 13% faster on an RTX 3060; with 2 =
+  one 32-thread workgroup per NVIDIA warp, two GPU-only runs gave different files - 4 and 8 agreed), falling
+  back to 4 / 2 where shared memory is short. `-hwdec` defaults to `auto`: on when the GPU encodes Hap, Hap
+  Alpha or Hap Q (10-15% faster, identical files), off for Hap R (slower: its GPU is the limit). The CPU help
+  test's CPU stretch is shorter (64 frames); clips under 200 frames stay GPU only.
+- **Hap R, frames without alpha:** the partition search works in 3 channels instead of 4 (a second pipeline,
+  picked per frame from an alpha check done while copying the frame in; same files on the test GPU).
+  `PPHAP_GPU_BC7_OPAQUE=0` turns it off.
+- **Hap R "easy block" early exit** (experiment, `PPHAP_GPU_BC7_EASY=<limit>`, off by default): blocks a
+  straight colour line fits within the limit (squared error summed over the block) skip the partition
+  search. 59% of a 4K test frame's blocks are within 16; measured on software Vulkan: limit 4 -0.02 dB,
+  16 -0.08 dB, 32 -0.15 dB, shader time 19-34% lower.
 - ppdecode exports `pp_decode_run2` / `pp_decode_release` instead of `pp_decode_run` (pphap 1.6.0 with
   the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
   D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).

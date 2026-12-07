@@ -144,14 +144,14 @@ struct PushConstants   // = Params in bc7_encode.comp
 };
 
 // the BC7 shader works on bc7Blocks() blocks per workgroup (16 invocations per block; 1.7.0: a setting,
-// PPHAP_GPU_BC7_BLOCKS = 2 / 4 / 8 - more blocks per workgroup means more threads in flight on GPUs that cap
+// PPHAP_GPU_BC7_BLOCKS = 2 / 4 / 8, default 8 - more blocks per workgroup means more threads in flight on GPUs that cap
 // the workgroups per multiprocessor; the output is the same)
 uint32_t bc7Blocks()
 {
     static const uint32_t b = [] {
         const char* e = getenv("PPHAP_GPU_BC7_BLOCKS");
-        const long v = e ? atol(e) : 2;
-        return (v == 2 || v == 4 || v == 8) ? uint32_t(v) : 2u;
+        const long v = e ? atol(e) : 8;   // (after kit 27: 8 fastest on an RTX 3060, and 2 = one warp per
+        return (v == 2 || v == 4 || v == 8) ? uint32_t(v) : 8u;   //  workgroup gave different files run to run)
     }();
     return b;
 }
@@ -231,6 +231,17 @@ uint32_t blockGroup()
     }();
     return g;
 }
+// 1.7.0: Hap R "easy block" limit (PPHAP_GPU_BC7_EASY, squared error summed over a 4x4 block that a straight
+// colour line leaves; 0 = off): such blocks skip the partition search (see bc7_encode.comp)
+uint32_t bc7EasyLimit()
+{
+    static const uint32_t v = [] {
+        const char* e = getenv("PPHAP_GPU_BC7_EASY");
+        const long x = e ? atol(e) : 0;
+        return uint32_t(std::min<long>(65535, std::max<long>(0, x)));
+    }();
+    return v;
+}
 uint32_t batchBlocks()
 {
     static const uint32_t b = [] {
@@ -244,29 +255,38 @@ uint32_t batchBlocks()
 // a frame's pixels into the GPU's upload buffer as padded RGBA8: rows and columns past the picture repeat
 // the last one (as the CPU's gatherBlock does); ARGB frames (pphap's decoded frames) are turned into RGBA
 // on the way, so they need no separate conversion first (1.7.0)
-void copyInRows(const Source& src, int pw, int y0, int y1, uint8_t* dst)
+// returns the AND of the alpha bytes it copied (255: every pixel opaque)
+uint32_t copyInRows(const Source& src, int pw, int y0, int y1, uint8_t* dst)
 {
+    uint32_t alphaAnd = 0xFFu;
     for (int y = y0; y < y1; ++y) {
         const uint8_t* row = src.data + size_t(std::min(y, src.h - 1)) * src.stride;
         uint32_t* d = reinterpret_cast<uint32_t*>(dst + size_t(y) * pw * 4);
+        uint32_t a = 0xFFu;
         if (!src.argb) {
             memcpy(d, row, size_t(src.w) * 4);
+            for (int x = 0; x < src.w; ++x) a &= row[size_t(x) * 4 + 3];
         } else {
             for (int x = 0; x < src.w; ++x) {
                 uint32_t v;
                 memcpy(&v, row + size_t(x) * 4, 4);
+                a &= v;                            // (alpha is the low byte of an ARGB word)
                 d[x] = (v >> 8) | (v << 24);   // bytes A R G B -> R G B A
             }
         }
         for (int x = src.w; x < pw; ++x) d[x] = d[src.w - 1];
+        alphaAnd &= a & 0xFFu;
     }
+    return alphaAnd;
 }
 // (1.7.0: in bands across the cores - with the GPU doing the encoding, this copy is a large part of the
 // CPU time per frame)
-void copyIn(const Source& src, int pw, int ph, uint8_t* dst)
+bool copyIn(const Source& src, int pw, int ph, uint8_t* dst)   // true: every pixel opaque
 {
     const int band = 64, n = (ph + band - 1) / band;
-    parallelFor(n, [&](int b) { copyInRows(src, pw, b * band, std::min(ph, (b + 1) * band), dst); });
+    std::atomic<uint32_t> alphaAnd{ 0xFFu };
+    parallelFor(n, [&](int b) { alphaAnd.fetch_and(copyInRows(src, pw, b * band, std::min(ph, (b + 1) * band), dst)); });
+    return alphaAnd.load() == 0xFFu;
 }
 
 // One GPU: its device, pipeline, tables and frame slots. The Vulkan instance and the choice of
@@ -407,11 +427,12 @@ private:
         VkShaderModule mod;
         if (vkCreateShaderModule(device_, &sm, nullptr, &mod) != VK_SUCCESS) return false;
         // (~3.2 KB of shared memory per block: fall back to 2 blocks where more don't fit)
-        const uint32_t bpg = bc7Blocks() * 3300u <= maxShared_ ? bc7Blocks() : 2u;
+        uint32_t bpg = bc7Blocks();
+        while (bpg > 2u && bpg * 3300u > maxShared_) bpg /= 2u;
         bc7Bpg_ = bpg;
-        const uint32_t spec[2] = { 16 * bpg, bpg };   // workgroup size, blocks per workgroup
-        VkSpecializationMapEntry me[2] = { { 0, 0, 4 }, { 1, 4, 4 } };
-        VkSpecializationInfo si{ 2, me, sizeof(spec), spec };
+        uint32_t spec[3] = { 16 * bpg, bpg, 0 };   // workgroup size, blocks per workgroup, OPAQ (VkBool32)
+        VkSpecializationMapEntry me[3] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 } };
+        VkSpecializationInfo si{ 3, me, sizeof(spec), spec };
         VkComputePipelineCreateInfo cp{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
         cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -420,6 +441,12 @@ private:
         cp.stage.pSpecializationInfo = &si;
         cp.layout = pipeLayout_;
         const VkResult r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cp, nullptr, &pipeline_);
+        // 1.7.0: the same shader for frames without alpha (3-channel partition search); optional
+        if (r == VK_SUCCESS && !(getenv("PPHAP_GPU_BC7_OPAQUE") && *getenv("PPHAP_GPU_BC7_OPAQUE") == '0')) {
+            spec[2] = 1;
+            if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cp, nullptr, &bc7OpaquePipeline_) != VK_SUCCESS)
+                bc7OpaquePipeline_ = VK_NULL_HANDLE;
+        }
         vkDestroyShaderModule(device_, mod, nullptr);
         return r == VK_SUCCESS;
     }
@@ -569,7 +596,7 @@ private:
     {
         const VkDeviceSize pixelBytes = VkDeviceSize(nBlocks) * 64, blockBytes = VkDeviceSize(nBlocks) * blockBytesOf(job);
         const long long t0 = nowNs();
-        copyIn(src, w, h, static_cast<uint8_t*>(s.upload.mapped));
+        const bool opaqueFrame = copyIn(src, w, h, static_cast<uint8_t*>(s.upload.mapped));
         if (!s.upload.coherent) {
             VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s.upload.memory, 0, VK_WHOLE_SIZE };
             vkFlushMappedMemoryRanges(device_, 1, &r);
@@ -618,6 +645,8 @@ private:
             pc.nudges = thorough ? 8 : TUNE_NUDGES;   // rounds of +-1 endpoint search on the winner
             if (const char* t = getenv("PPHAP_GPU_TUNING"))   // development: "parts,parts3,iters,nudges"
                 sscanf(t, "%u,%u,%u,%u", &pc.parts, &pc.parts3, &pc.iters, &pc.nudges);
+            pc.parts = (pc.parts & 0xFFFFu) | (bc7EasyLimit() << 16);   // 1.7.0: "easy block" early exit
+            if (opaqueFrame && bc7OpaquePipeline_) pipe = bc7OpaquePipeline_;   // 1.7.0: no alpha anywhere
         }
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0, 1, &s.set, 0, nullptr);
@@ -713,6 +742,7 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkPipeline hapqPipeline_ = VK_NULL_HANDLE;   // Hap Q (null: not on this GPU)
     VkPipeline bc1Pipeline_ = VK_NULL_HANDLE;    // 1.7.0: Hap / Hap Alpha (null: not on this GPU)
+    VkPipeline bc7OpaquePipeline_ = VK_NULL_HANDLE;   // 1.7.0: Hap R for frames without alpha
     bool stampsOk_ = false;
     uint32_t maxShared_ = 16384, bc7Bpg_ = 2;
     float stampPeriod_ = 1.0f;

@@ -35,7 +35,7 @@ layout(push_constant) uniform Params {
     uint blocksX;        // width / 4
     uint startBlock;     // first block of this dispatch
     uint numBlocks;      // blocks in the whole frame
-    uint parts;          // 2-subset partitions tried for modes 1 / 3 / 7 (1..8)
+    uint parts;          // 2-subset partitions tried for modes 1 / 3 / 7 (1..8); bits 16+: "easy block" limit (1.7.0)
     uint parts3;         // 3-subset partitions tried for mode 0 (0..4)
     uint iters;          // least-squares passes per job (1..4); + 16: p-bits by estimate only
                          // (else every combination is fitted on the last pass; ~0.1 dB, faster)
@@ -49,6 +49,8 @@ layout(std430, binding = 3) writeonly buffer Dbg { uint dbg[]; };   // the winne
 #endif
 
 layout(constant_id = 1) const uint BPG = 2u;     // blocks per workgroup
+// 1.7.0: the host found every pixel of the frame opaque - the partition search then works in 3 channels
+layout(constant_id = 2) const bool OPAQ = false;
 const uint MAXJ = 56u;   // jobs per block (opaque: 9 + 4*parts + 3*parts3 <= 53; alpha: 25 + 2*parts <= 41)
 const uint ALPHA_WEIGHT = 3u;   // alpha error weight in blocks with alpha (as the 1.2.0 shader)
 
@@ -98,6 +100,30 @@ vec4 symStart(Sym m)
     if (m.d.z > best) { v = c2; best = m.d.z; }
     if (m.d.w > best) { v = c3; }
     return v;
+}
+
+// 1.7.0: the partition search's matrix maths; with OPAQ, alpha (always 0 there) is left out
+void pSymAdd(inout Sym m, vec4 p)
+{
+    if (OPAQ) { m.d.xyz += p.xyz * p.xyz; m.a.xy += p.x * p.yz; m.b.x += p.y * p.z; }
+    else symAdd(m, p);
+}
+vec4 pSymMul(Sym m, vec4 v)
+{
+    if (OPAQ) return vec4(m.d.x * v.x + m.a.x * v.y + m.a.y * v.z,
+                          m.a.x * v.x + m.d.y * v.y + m.b.x * v.z,
+                          m.a.y * v.x + m.b.x * v.y + m.d.z * v.z, 0.0);
+    return symMul(m, v);
+}
+vec4 pSymStart(Sym m)
+{
+    if (OPAQ) {
+        vec4 v = vec4(m.d.x, m.a.x, m.a.y, 0.0); float best = m.d.x;
+        if (m.d.y > best) { v = vec4(m.a.x, m.d.y, m.b.x, 0.0); best = m.d.y; }
+        if (m.d.z > best) { v = vec4(m.a.y, m.b.x, m.d.z, 0.0); }
+        return v;
+    }
+    return symStart(m);
 }
 
 // ---- small helpers ---------------------------------------------------------------------------
@@ -436,11 +462,11 @@ float residualOf(float n, vec4 s, Sym q)
     vec4 m = s / n;
     sc.d -= s * m; sc.a -= s.x * m.yzw; sc.b -= vec3(s.y * m.z, s.y * m.w, s.z * m.w);
     float tr = sc.d.x + sc.d.y + sc.d.z + sc.d.w;
-    vec4 v = symStart(sc);
+    vec4 v = pSymStart(sc);
     if (dot(v, v) < 1e-12) return max(tr, 0.0);
-    for (int it = 0; it < 3; ++it) { vec4 w = symMul(sc, v); float l = length(w); if (l < 1e-6) break; v = w / l; }
+    for (int it = 0; it < 3; ++it) { vec4 w = pSymMul(sc, v); float l = length(w); if (l < 1e-6) break; v = w / l; }
     v = normalize(v);
-    return max(tr - dot(v, symMul(sc, v)), 0.0);
+    return max(tr - dot(v, pSymMul(sc, v)), 0.0);
 }
 
 float gN; vec4 gS; Sym gQ;
@@ -450,7 +476,7 @@ void sums(uint base, uint mask, vec4 on)
     [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
         if (((mask >> i) & 1u) == 0u) continue;
         vec4 p = pixelRot(sPxF[base + i], 0u) * on;
-        gN += 1.0; gS += p; symAdd(gQ, p);
+        gN += 1.0; gS += p; pSymAdd(gQ, p);
     }
 }
 
@@ -464,7 +490,7 @@ void estimatePart(uint base, uint m1, vec4 on, float tN, vec4 tS, Sym tQ, bool w
         float t = sT[base + i];
         if (((m1 >> i) & 1u) != 0u) {
             vec4 p = pixelRot(sPxF[base + i], 0u) * on;
-            n1 += 1.0; s1 += p; symAdd(q1, p);
+            n1 += 1.0; s1 += p; pSymAdd(q1, p);
             lo1 = min(lo1, t); hi1 = max(hi1, t);
         } else { lo0 = min(lo0, t); hi0 = max(hi0, t); }
     }
@@ -616,7 +642,8 @@ void main()
     uint blk = min(block, pc.numBlocks - 1u);
     uint by = blk / pc.blocksX, bx = blk - by * pc.blocksX;
     uint base = jb * 16u, jbase = jb * MAXJ, tbase = jb * 16u;
-    uint parts = clamp(pc.parts, 1u, 8u), parts3 = min(pc.parts3, 4u);
+    uint parts = clamp(pc.parts & 0xFFFFu, 1u, 8u), parts3 = min(pc.parts3, 4u);
+    const float easyLimit = float(pc.parts >> 16u);
     uint iters = clamp(pc.iters & 15u, 1u, 4u), nudges = min(pc.nudges, 8u);
     gFastP = (pc.iters & 16u) != 0u;
 
@@ -625,9 +652,9 @@ void main()
     sPx[base + lane] = v;
     sPxF[base + lane] = vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u));
     barrier();
-    bool opaque = true, blockFlat = true;
+    bool opaque = true, blockFlat = true, easy = false;
     for (uint i = 0u; i < 16u; ++i) {
-        if ((sPx[base + i] >> 24u) != 255u) opaque = false;
+        if (!OPAQ && (sPx[base + i] >> 24u) != 255u) opaque = false;
         if (sPx[base + i] != sPx[base]) blockFlat = false;
     }
     // a block of one colour: modes 6 and 5 hold any colour exactly or within one step; the
@@ -639,13 +666,22 @@ void main()
     {   // the block's principal axis (every lane computes the same); each lane projects its pixel
         Sym sc = tQ; vec4 m = tS / 16.0;
         sc.d -= tS * m; sc.a -= tS.x * m.yzw; sc.b -= vec3(tS.y * m.z, tS.y * m.w, tS.z * m.w);
-        vec4 axis = symStart(sc);
-        for (int it = 0; it < 4; ++it) { vec4 v = symMul(sc, axis); float l = length(v); if (l < 1e-6) break; axis = v / l; }
+        vec4 axis = pSymStart(sc);
+        for (int it = 0; it < 4; ++it) { vec4 v = pSymMul(sc, axis); float l = length(v); if (l < 1e-6) break; axis = v / l; }
         axis = dot(axis, axis) > 1e-12 ? normalize(axis) : vec4(0.0);
         sT[base + lane] = dot(pixelRot(sPxF[base + lane], 0u) * on - m, axis);
+        // 1.7.0 "easy" block: what a straight line through all 16 pixels leaves is within the limit (squared
+        // error summed over the block). The partitioned modes can hardly beat modes 6 / 5 / 4 there, so the
+        // partition estimates and modes 0 / 1 / 3 / 7 are skipped, as for a block of one colour.
+        if (easyLimit > 0.0 && !blockFlat) {
+            float tr = sc.d.x + sc.d.y + sc.d.z + sc.d.w;
+            float left = dot(axis, axis) > 0.0 ? tr - dot(axis, pSymMul(sc, axis)) : tr;
+            if (left <= easyLimit) easy = true;
+        }
     }
     barrier();
-    for (uint t = 0u; t < 4u && !blockFlat; ++t) {
+    const bool skipParts = blockFlat || easy;
+    for (uint t = 0u; t < 4u && !skipParts; ++t) {
         uint p = lane + 16u * t;
         // modes 1 (3-bit indices) / 7 (2-bit) and 3 (2-bit)
         float e2, e3;
@@ -653,7 +689,7 @@ void main()
         sEst[jb * 64u + p] = e3;
         sEstB[jb * 64u + p] = e2;
     }
-    if (opaque && parts3 > 0u && !blockFlat) {
+    if (opaque && parts3 > 0u && !skipParts) {
         uint ma = mask3(lane, 1u), mb = mask3(lane, 2u);
         sums(base, ma, on);
         float e = residualOf(gN, gS, gQ);
@@ -679,7 +715,7 @@ void main()
                     sJob[jbase + n++] = jobDesc(4u, 0u, r, s, 0u, cand);
                     sJob[jbase + n++] = jobDesc(4u, 1u, r, s, 0u, cand++);
                 }
-        for (uint t = 0u; t < (blockFlat ? 0u : parts); ++t) {
+        for (uint t = 0u; t < (skipParts ? 0u : parts); ++t) {
             uint part = 0u, partB = 0u; float lowest = 3.4e38, lowestB = 3.4e38;
             for (uint p = 0u; p < 64u; ++p) {
                 if (sEst[jb * 64u + p] < lowest) { lowest = sEst[jb * 64u + p]; part = p; }
@@ -700,7 +736,7 @@ void main()
                 sJob[jbase + n++] = jobDesc(7u, 1u, 0u, 0u, part, cand++);
             }
         }
-        if (opaque && want(0u) && !blockFlat)
+        if (opaque && want(0u) && !skipParts)
             for (uint t = 0u; t < parts3; ++t) {
                 uint part = 0u; float lowest = 3.4e38;
                 for (uint p = 0u; p < 16u; ++p) if (sEst3[jb * 16u + p] < lowest) { lowest = sEst3[jb * 16u + p]; part = p; }
