@@ -1,4 +1,6 @@
 #include <cstring>
+#include <string>
+#include <vector>
 #include "codec_registration.hpp"
 #include "configure.hpp"
 #include "export_settings.hpp"
@@ -56,6 +58,84 @@ static void describeNoiseParam(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
         StringForPr label(n == 0 ? std::wstring(L"0% (off)") : std::to_wstring(n) + L"%");
         suite->AddConstrainedValuePair(exID, 0, k_noiseParamName, &one, label);
     }
+}
+
+// PixelPress 1.7.0: GPU encoding - "Use GPU" Off / On (default Off) and "Hap R on the GPU" Fast / Best (default
+// Fast), dropdowns in the codec group like the noise. Presets made before 1.7.0 get them in postProcessParams.
+const char* const k_gpuParamName = "PPHAPGpu";
+const char* const k_gpuHapRParamName = "PPHAPGpuHapR";
+
+static void addMenuParam(PrSDKExportParamSuite* suite, csSDK_uint32 exID, csSDK_int32 group, const char* parent,
+                         const char* name, int maxValue, int defaultValue)
+{
+    exNewParamInfo p;
+    exParamValues v;
+    memset(&p, 0, sizeof p);
+    memset(&v, 0, sizeof v);
+    p.structVersion = 1;
+    SDKStringConvert::to_buffer(std::string(name), p.identifier);
+    p.paramType = exParamType_int;
+    p.flags = exParamFlag_none;
+    v.structVersion = 1;
+    v.rangeMin.intValue = 0;
+    v.rangeMax.intValue = maxValue;
+    v.value.intValue = defaultValue;
+    v.disabled = kPrFalse;
+    v.hidden = kPrFalse;
+    p.paramValues = v;
+    suite->AddParam(exID, group, parent, &p);
+}
+
+static void describeMenuParam(PrSDKExportParamSuite* suite, csSDK_uint32 exID, const char* name, const wchar_t* title,
+                              const wchar_t* tooltip, const std::vector<std::wstring>& labels, bool disabled)
+{
+    suite->SetParamName(exID, 0, name, StringForPr(title));
+    suite->SetParamDescription(exID, 0, name, StringForPr(tooltip));
+    exParamValues v;
+    if (suite->GetParamValue(exID, 0, name, &v) == suiteError_NoError) {
+        v.rangeMin.intValue = 0;
+        v.rangeMax.intValue = int(labels.size()) - 1;
+        v.disabled = disabled ? kPrTrue : kPrFalse;
+        v.hidden = kPrFalse;
+        suite->ChangeParam(exID, 0, name, &v);
+    }
+    suite->ClearConstrainedValues(exID, 0, name);
+    for (size_t n = 0; n < labels.size(); ++n) {
+        exOneParamValueRec one;
+        memset(&one, 0, sizeof one);
+        one.intValue = int(n);
+        StringForPr label(labels[n]);
+        suite->AddConstrainedValuePair(exID, 0, name, &one, label);
+    }
+}
+
+static int getMenuSetting(PrSDKExportParamSuite* suite, csSDK_uint32 exID, const char* name, int maxValue, int fallback)
+{
+    exParamValues v;
+    memset(&v, 0, sizeof v);
+    if (suite->GetParamValue(exID, 0, name, &v) != suiteError_NoError)
+        return fallback;
+    const int n = v.value.intValue;
+    return (n >= 0 && n <= maxValue) ? n : fallback;
+}
+
+static void addGpuParams(PrSDKExportParamSuite* suite, csSDK_uint32 exID, csSDK_int32 group, const char* parent)
+{
+    addMenuParam(suite, exID, group, parent, k_gpuParamName, 1, 0);
+    addMenuParam(suite, exID, group, parent, k_gpuHapRParamName, 1, 0);
+}
+
+static void describeGpuParams(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
+{
+    const bool gpuOn = getMenuSetting(suite, exID, k_gpuParamName, 1, 0) != 0;
+    describeMenuParam(suite, exID, k_gpuParamName, STR_GPU, STR_GPU_TOOLTIP, { L"Off", L"On" }, false);
+    describeMenuParam(suite, exID, k_gpuHapRParamName, STR_GPU_HAPR, STR_GPU_HAPR_TOOLTIP, { L"Fast", L"Best" }, !gpuOn);
+}
+
+void getGpuSettings(PrSDKExportParamSuite* suite, csSDK_uint32 exID, bool& gpuOn, bool& hapRBest)
+{
+    gpuOn = getMenuSetting(suite, exID, k_gpuParamName, 1, 0) != 0;
+    hapRBest = getMenuSetting(suite, exID, k_gpuHapRParamName, 1, 0) != 0;
 }
 
 float getNoiseSetting(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
@@ -262,6 +342,7 @@ prMALError generateDefaultParams(exportStdParms *stdParms, exGenerateDefaultPara
             exportParamSuite->AddParam(exporterPluginID, mgroupIndex, codec.details().premiereGroupName.c_str(), &chunkCountParam);
         }
         addNoiseParam(exportParamSuite, exporterPluginID, mgroupIndex, codec.details().premiereGroupName.c_str());
+        addGpuParams(exportParamSuite, exporterPluginID, mgroupIndex, codec.details().premiereGroupName.c_str());   // 1.7.0
 
         if (codec.details().hasQualityForSubType(codec.details().defaultSubType))
         {
@@ -509,6 +590,12 @@ prMALError postProcessParams(exportStdParms *stdParmsP, exPostProcessParamsRec *
             addNoiseParam(settings->exportParamSuite, exID, 0, codec.details().premiereGroupName.c_str());
         describeNoiseParam(settings->exportParamSuite, exID);
     }
+    {   // 1.7.0: presets from before 1.7.0 have no GPU params yet
+        exParamValues probe;
+        if (settings->exportParamSuite->GetParamValue(exID, 0, k_gpuParamName, &probe) != suiteError_NoError)
+            addGpuParams(settings->exportParamSuite, exID, 0, codec.details().premiereGroupName.c_str());
+        describeGpuParams(settings->exportParamSuite, exID);
+    }
 
     settings->exportParamSuite->SetParamName(exID, 0, ADBEBasicAudioGroup, StringForPr(BASIC_AUDIO_PARAM_GROUP_NAME));
 
@@ -649,6 +736,7 @@ prMALError validateParamChanged(exportStdParms *stdParmsP, exParamChangedRec *va
         settings->exportParamSuite->ChangeParam(exID, 0, codec.details().premiereChunkCountName.c_str(), &chunkCountValues);
     }
     describeNoiseParam(settings->exportParamSuite, exID);
+    describeGpuParams(settings->exportParamSuite, exID);   // 1.7.0 ("Hap R on the GPU" greyed out while the GPU is off)
 
     return malNoError;
 }

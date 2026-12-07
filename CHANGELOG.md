@@ -53,6 +53,12 @@
 - **Hap R, frames without alpha:** the partition search works in 3 channels instead of 4 (a second pipeline,
   picked per frame from an alpha check done while copying the frame in; same files on the test GPU).
   `PPHAP_GPU_BC7_OPAQUE=0` turns it off.
+- **GPU encoding in the Adobe plugins.** After Effects (output module options) and Premiere (Advanced video):
+  "Use GPU" Off / On (default Off) and "Hap R on the GPU" Fast / Best (default Fast; greyed out while the
+  GPU is off). With it on, Hap R (Fast quality, the plugins' default), Hap Q, Hap and Hap Alpha are
+  encoded on the GPU with the most video memory; frames wait for the GPU rather than going to the CPU
+  (`ppConfigurePluginGpu`), and a machine without a usable GPU encodes on the CPU as before. Settings and
+  presets from earlier versions get the defaults.
 - **`-gpu_quality fast|best`** (Hap R on the GPU; the app's "Hap R on the GPU: Fast / Best" menu): fast, the
   default, uses the "easy block" early exit below at limit 16 - kit 28 on an RTX 3060 laptop, 4K: 20.7 fps
   instead of 15.0 (+38%), 48.55 dB instead of 48.96. best = the full search. The Adobe plugins keep the

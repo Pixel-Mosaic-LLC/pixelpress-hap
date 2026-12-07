@@ -486,3 +486,13 @@ size_t HapEncoderJob::getMaxEncodedSize() const
 {
     return HapMaxEncodedLength(count_, const_cast<unsigned long*>(&sizes_[0]), const_cast<unsigned int*>(&textureFormats_[0]), const_cast<unsigned int*>(&chunkCounts_[0]));
 }
+
+// PixelPress 1.7.0: the plugins' "Use GPU" and "Hap R on the GPU" settings (see codec_registration.hpp).
+// A frame waits for a GPU slot instead of going to the CPU (on a laptop the CPU slowed the GPU down: kits
+// 26-28); the default GPU is the one with the most video memory.
+void ppConfigurePluginGpu(bool on, bool hapRBest)
+{
+    gpubc7::setMode(on ? gpubc7::Mode::On : gpubc7::Mode::Off);
+    gpubc7::setBc7EasyLimit(hapRBest ? 0u : 16u);
+    gpubc7::setCpuHelp(false);
+}

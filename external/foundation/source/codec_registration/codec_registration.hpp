@@ -358,3 +358,8 @@ private:
 };
 
 #endif
+
+// PixelPress 1.7.0: GPU encoding for the Adobe plugins, set at the start of each export (implemented by the
+// codec, codec/codec.cpp). on: Hap R (Fast quality), Hap Q, Hap and Hap Alpha go to the GPU when one can take
+// them (else the CPU, as before); hapRBest: Hap R's full GPU search instead of Fast's.
+void ppConfigurePluginGpu(bool on, bool hapRBest);

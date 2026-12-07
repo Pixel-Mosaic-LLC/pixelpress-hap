@@ -225,7 +225,9 @@ enum class UIItem : int {
     SubType,
     Quality,
     Chunks,
-    Noise
+    Noise,
+    Gpu,        // 1.7.0
+    GpuHapR
 };
 
 class UIView {
@@ -291,7 +293,7 @@ private:
     std::vector<UIValueItem> items_;
 };
 
-bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise, void *platformSpecific)
+bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise, int& gpu, int& gpuHapR, void *platformSpecific)
 {
     bool didSave = false;
     const auto& codec = *CodecRegistry::codec();
@@ -323,6 +325,12 @@ bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise
                 { 0, "0% (off)" }, { 1, "1%" }, { 2, "2%" }, { 3, "3%" }, { 4, "4%" }, { 5, "5%" } };
             view.addItem(UIValueItem(static_cast<int>(UIItem::Noise), "Anti-banding noise", noiseItems,
                                      makeTag((int)std::lround(noise))));
+        }
+        {   // 1.7.0: GPU encoding (off by default); Hap R on the GPU: Fast (default) / Best
+            std::vector<std::pair<int, std::string>> gpuItems = { { 0, "Off" }, { 1, "On" } };
+            view.addItem(UIValueItem(static_cast<int>(UIItem::Gpu), "Use GPU", gpuItems, makeTag(gpu)));
+            std::vector<std::pair<int, std::string>> haprItems = { { 0, "Fast" }, { 1, "Best" } };
+            view.addItem(UIValueItem(static_cast<int>(UIItem::GpuHapR), "Hap R on the GPU", haprItems, makeTag(gpuHapR)));
         }
 
         // Cause UI to be aptly enabled/disabled
@@ -361,6 +369,10 @@ bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise
             if (noiseItem) {
                 noise = float(std::clamp(noiseItem->getSelectedMenuItemTag(), 0, (int)kUiNoiseMax));
             }
+            if (UIValueItem *gpuItem = view.getItem(static_cast<int>(UIItem::Gpu)))
+                gpu = std::clamp(gpuItem->getSelectedMenuItemTag(), 0, 1);
+            if (UIValueItem *haprItem = view.getItem(static_cast<int>(UIItem::GpuHapR)))
+                gpuHapR = std::clamp(haprItem->getSelectedMenuItemTag(), 0, 1);
             didSave = true;
         }
         [window close];
