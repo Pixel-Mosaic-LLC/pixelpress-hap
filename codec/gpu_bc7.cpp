@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #if defined(_WIN32)
@@ -37,6 +38,38 @@ struct GpuTiming {
     std::atomic<long long> uploadNs{ 0 }, gpuNs{ 0 }, readbackNs{ 0 }, frames{ 0 }, tries{ 0 }, busy{ 0 };
 };
 GpuTiming g_timing;
+
+// 1.7.0: when every GPU slot is busy, should this frame go to the CPU or wait for the GPU? Frames are
+// written in order, so a CPU frame that takes longer than the GPU needs to get through all the frames in
+// progress holds everything up (a laptop's Hap Q: "CPU + GPU" 22 fps, GPU only 30). Measured as it runs:
+// the time a frame takes on the GPU (per slot) and on the CPU, per kind of frame.
+struct Split {
+    std::mutex m;
+    double gpuSec[2] = { 0, 0 }, cpuSec[2] = { 0, 0 };   // smoothed time per frame, by Kind (BC7, HapQ)
+    long long gpuN[2] = { 0, 0 }, cpuN[2] = { 0, 0 };
+    long long waited[2] = { 0, 0 };                      // frames that waited for the GPU instead
+    int depth = 16;                                      // frames in progress (pphap sets it)
+    int slots = 3;                                       // GPU slots in all, all GPUs
+};
+Split g_split;
+inline void noteTime(double* avg, long long* n, int k, double sec)
+{
+    std::lock_guard<std::mutex> lock(g_split.m);
+    avg[k] = n[k] < 4 ? (avg[k] * double(n[k]) + sec) / double(n[k] + 1) : avg[k] * 0.9 + sec * 0.1;
+    n[k]++;
+}
+// true: better to wait for a GPU slot than to encode this frame on the CPU
+bool cpuWouldStall(int k)
+{
+    std::lock_guard<std::mutex> lock(g_split.m);
+    if (getenv("PPHAP_GPU_SPLIT") && std::string(getenv("PPHAP_GPU_SPLIT")) == "always") return false;   // 1.6.0 behaviour (tests)
+    if (g_split.gpuN[k] < 4 || g_split.cpuN[k] < 2) return false;   // still finding out how fast each is
+    const double gpuFps = double(g_split.slots) / std::max(1e-6, g_split.gpuSec[k]);
+    // while one CPU frame is encoded, the GPU gets through this many frames; near the number of frames in
+    // progress and the GPU sits waiting for that CPU frame to be written (CPU frames also slow the GPU's
+    // copies, so the line is drawn a bit early)
+    return gpuFps * g_split.cpuSec[k] > 0.75 * double(g_split.depth);
+}
 inline long long nowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -486,10 +519,12 @@ private:
             vkInvalidateMappedMemoryRanges(device_, 1, &r);
         }
         memcpy(out, s.readback.mapped, size_t(blockBytes));
+        const long long t3 = nowNs();
         g_timing.uploadNs += t1 - t0;
         g_timing.gpuNs += t2 - t1;
-        g_timing.readbackNs += nowNs() - t2;
+        g_timing.readbackNs += t3 - t2;
         g_timing.frames++;
+        noteTime(g_split.gpuSec, g_split.gpuN, job.kind == Kind::HapQ ? 1 : 0, (t3 - t0) / 1e9);
         return true;
     }
 
@@ -595,8 +630,19 @@ public:
                 anyReady = true;
                 if (Slot* slot = d.tryAcquire()) return d.encodeIn(slot, job, rgba, w, h, out);
             }
-            if (anyReady && !wait) g_timing.busy++;   // every slot busy: the CPU takes this frame
-            if (!anyReady || !wait) return false;
+            // every slot busy: the CPU takes this frame - unless the CPU is so much slower that it would
+            // hold up the frames behind it (1.7.0); then this frame waits for a slot
+            bool waitHere = wait;
+            if (anyReady && !wait) {
+                if (cpuWouldStall(job.kind == Kind::HapQ ? 1 : 0)) {
+                    waitHere = true;
+                    std::lock_guard<std::mutex> lock(g_split.m);
+                    g_split.waited[job.kind == Kind::HapQ ? 1 : 0]++;
+                } else {
+                    g_timing.busy++;
+                }
+            }
+            if (!anyReady || !waitHere) return false;
             std::unique_lock<std::mutex> lock(anyFreeMutex_);
             anyFree_.wait_for(lock, std::chrono::milliseconds(50));   // a slot is given back (or re-check)
         }
@@ -748,6 +794,10 @@ private:
             if (d->ready()) { used += (used.empty() ? "" : " + ") + std::string(label); devices_.push_back(std::move(d)); }
             else why += std::string(why.empty() ? "" : "; ") + g.name + ": " + d->why();
         }
+        {   // 1.7.0: for the CPU / GPU split (3 slots a GPU)
+            std::lock_guard<std::mutex> lock(g_split.m);
+            g_split.slots = std::max(1, int(devices_.size()) * 3);
+        }
         for (auto& g : list_)
             if (std::find(use.begin(), use.end(), g.index) == use.end() && g.rank < 3) {
                 char b[300];
@@ -820,6 +870,17 @@ long long framesEncoded()
     return g_mode == Mode::Off || !g_ready ? 0 : Gpus::instance().frames();
 }
 
+void setPipelineDepth(int frames)
+{
+    std::lock_guard<std::mutex> lock(g_split.m);
+    g_split.depth = std::max(1, frames);
+}
+
+void noteCpuFrame(bool hapQ, double seconds)
+{
+    noteTime(g_split.cpuSec, g_split.cpuN, hapQ ? 1 : 0, seconds);
+}
+
 std::string timingReport(double wallSeconds)
 {
     const long long f = g_timing.frames, t = g_timing.tries;
@@ -830,7 +891,15 @@ std::string timingReport(double wallSeconds)
              "on average %.1f frames on the GPU at once; %lld of %lld frames found every GPU slot busy and went to the CPU",
              up, gpu, rb, wallSeconds > 0 ? (g_timing.uploadNs + g_timing.gpuNs + g_timing.readbackNs) / 1e9 / wallSeconds : 0.0,
              (long long)g_timing.busy, t);
-    return b;
+    std::string r = b;
+    std::lock_guard<std::mutex> lock(g_split.m);
+    for (int k = 0; k < 2; ++k)
+        if (g_split.gpuN[k] > 0 && (g_split.cpuN[k] > 0 || g_split.waited[k] > 0)) {
+            snprintf(b, sizeof(b), "; %s frame time: GPU %.0f ms (%d slots), CPU %.0f ms; %lld frames waited for the GPU instead of the CPU",
+                     k ? "Hap Q" : "BC7", g_split.gpuSec[k] * 1000, g_split.slots, g_split.cpuSec[k] * 1000, (long long)g_split.waited[k]);
+            r += b;
+        }
+    return r;
 }
 
 std::string framesPerGpu()

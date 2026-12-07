@@ -261,6 +261,11 @@ private:
 			            : gpubc7::tryEncode(padded, pw, ph, outputBuffer.data())) {
 				return;
 			}
+			// 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
+			const auto t0 = std::chrono::steady_clock::now();
+			encodeCpu(in_rgba, outputBuffer.data());
+			gpubc7::noteCpuFrame(false, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+			return;
 		}
 		encodeCpu(in_rgba, outputBuffer.data());
 	}

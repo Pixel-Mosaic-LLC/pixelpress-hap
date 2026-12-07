@@ -73,6 +73,11 @@ long long framesEncoded();
 std::string framesPerGpu();
 // 1.7.0 (PPHAP_TIMING): average time per GPU frame and how often every slot was busy; "" if none
 std::string timingReport(double wallSeconds);
+// 1.7.0: the CPU / GPU split. pphap says how many frames can be in progress; the encoders say how long a
+// frame took on the CPU after the GPU had no room. With these, a frame that finds every GPU slot busy waits
+// for one when encoding it on the CPU would hold up the frames behind it (PPHAP_GPU_SPLIT=always: never wait).
+void setPipelineDepth(int frames);
+void noteCpuFrame(bool hapQ, double seconds);
 
 // 3-subset modes (BC7 modes 0 and 2): rarely chosen, about 2x the GPU time. Off by default.
 void setThorough(bool on);

@@ -10,6 +10,7 @@
 #include "bc7decomp.h"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -440,7 +441,18 @@ private:
             static const bool gpuOnly = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
             out.resize(size_t(pw / 4) * (ph / 4) * 16);
             if (gpubc7::encodeHapQ(src, pw, ph, out.data(), effort_, int(yRad_), gpuOnly)) return;
+            // 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
+            const auto t0 = std::chrono::steady_clock::now();
+            convertCpu(rgba, ycocg, out);
+            gpubc7::noteCpuFrame(true, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            return;
         }
+        convertCpu(rgba, ycocg, out);
+    }
+
+    void convertCpu(const uint8_t* rgba, std::vector<uint8_t>& ycocg, std::vector<uint8_t>& out)
+    {
+        const int w = frameSize().width, h = frameSize().height;
         const size_t rowbytes = size_t(w) * 4;
         ycocg.resize(rowbytes * h);
         // same RGB -> [Co, Cg, 0, Y] conversion as 1.0 (so both engines target the same values)

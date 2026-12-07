@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -1858,6 +1859,7 @@ int main(int argc, char** argv)
         if (freeRam > 0) memBudget = std::max<size_t>(size_t(1) << 30, std::min<size_t>(memBudget, size_t(freeRam / 4)));
     }
     const size_t maxInFlight = std::max<size_t>(4, std::min(size_t(nThreads) * 2, memBudget / (frameBytes * 2 + 1)));
+    gpubc7::setPipelineDepth(int(maxInFlight));   // 1.7.0: for deciding when the CPU should help the GPU
     src = std::make_unique<PrefetchSource>(std::move(src), std::max<size_t>(2, std::min<size_t>(8, (size_t(512) << 20) / (frameBytes + 1))));
     std::deque<std::future<std::vector<uint8_t>>> inFlight;
     std::mutex encMutex;   // encoder->create() is not assumed thread safe
@@ -1869,15 +1871,22 @@ int main(int argc, char** argv)
     std::chrono::steady_clock::time_point firstWritten;   // for the CPU report: start-up vs steady speed
     // 1.7.0 (PPHAP_TIMING): where this thread waits - for the decoder, for the encoders, or on the writer
     const bool timing = getenv("PPHAP_TIMING") != nullptr;
-    double waitRead = 0, waitEncode = 0, writing = 0;
+    double waitRead = 0, waitEncode = 0, writing = 0, waitRoom = 0;
     auto secondsSince = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
     };
-    auto writeOne = [&]() {
+
+    // 1.7.0: frames are written on their own thread, in order, so writing a frame (up to 40% of the time on a
+    // laptop disk) never stops new frames from being handed to the encoders
+    std::mutex qm;
+    std::condition_variable qChanged;
+    bool producerDone = false;
+    size_t writing1 = 0;                   // the frame the writer has taken off the queue (0 or 1)
+    std::exception_ptr writerError;
+    auto writeFrame = [&](std::future<std::vector<uint8_t>>& fut) {
         auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint8_t> encoded = inFlight.front().get();   // rethrows encode errors
+        std::vector<uint8_t> encoded = fut.get();   // rethrows encode errors
         waitEncode += secondsSince(t0);
-        inFlight.pop_front();
         t0 = std::chrono::steady_clock::now();
         writer->writeVideoFrame(encoded.data(), encoded.size());
         writing += secondsSince(t0);
@@ -1888,6 +1897,36 @@ int main(int argc, char** argv)
         bytesWritten += encoded.size();
         auto now = std::chrono::steady_clock::now();
         if (now - lastReport >= period) { lastReport = now; progress.emit(framesWritten, bytesWritten, false); }
+    };
+    std::thread writerThread([&] {
+        for (;;) {
+            std::future<std::vector<uint8_t>> next;
+            {
+                std::unique_lock<std::mutex> lock(qm);
+                qChanged.wait(lock, [&] { return !inFlight.empty() || producerDone; });
+                if (inFlight.empty()) return;
+                next = std::move(inFlight.front());
+                inFlight.pop_front();
+                writing1 = 1;
+            }
+            try {
+                writeFrame(next);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(qm);
+                writerError = std::current_exception();
+                writing1 = 0;
+                qChanged.notify_all();
+                return;
+            }
+            std::lock_guard<std::mutex> lock(qm);
+            writing1 = 0;
+            qChanged.notify_all();
+        }
+    });
+    auto finishWriter = [&]() {
+        { std::lock_guard<std::mutex> lock(qm); producerDone = true; }
+        qChanged.notify_all();
+        if (writerThread.joinable()) writerThread.join();
     };
 
     int exitCode = 0;
@@ -1904,22 +1943,33 @@ int main(int argc, char** argv)
             }
             auto data = std::make_shared<Frame>(std::move(frame));
             frame = Frame();
-            inFlight.push_back(std::async(std::launch::async, [data, j = std::shared_ptr<EncoderJob>(std::move(job))]() mutable {
+            auto fut = std::async(std::launch::async, [data, j = std::shared_ptr<EncoderJob>(std::move(job))]() mutable {
                 j->copyExternalToLocal(data->data, data->stride,
                                        FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft));
                 data.reset();   // 1.2.1: the job has its own copy now (1.7.0: an in-process frame goes back to ffmpeg)
                 EncodeOutput out;
                 j->encode(out);
                 return std::move(out.buffer);
-            }));
-            while (inFlight.size() >= maxInFlight) writeOne();
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            {
+                std::unique_lock<std::mutex> lock(qm);
+                inFlight.push_back(std::move(fut));
+                qChanged.notify_all();
+                // room for the next frame: at most maxInFlight frames encoding or waiting to be written
+                qChanged.wait(lock, [&] { return writerError || inFlight.size() + writing1 < maxInFlight; });
+                if (writerError) break;
+            }
+            waitRoom += secondsSince(t0);
             tRead = std::chrono::steady_clock::now();
         }
-        while (!inFlight.empty()) writeOne();
+        finishWriter();   // writes what is still in progress
+        if (writerError) std::rethrow_exception(writerError);
         writer->flush();
         writer->writeTrailer();
         writer->close();
     } catch (const std::exception& e) {
+        finishWriter();
         while (!inFlight.empty()) { try { inFlight.front().get(); } catch (...) {} inFlight.pop_front(); }
         fprintf(stderr, "\npphap: error: %s\n", e.what());
         exitCode = 1;
@@ -1930,8 +1980,10 @@ int main(int argc, char** argv)
         const double wall = secondsSince(progress.start);
         fprintf(stderr, "pphap: timing: %.2f s for %lld frames (%.2f fps); frames in progress at most %zu\n",
                 wall, framesWritten, framesWritten / wall, maxInFlight);
-        fprintf(stderr, "pphap: timing: waiting for decoded frames %.2f s (%.0f%%), for encoded frames %.2f s (%.0f%%), writing %.2f s (%.0f%%)\n",
-                waitRead, 100 * waitRead / wall, waitEncode, 100 * waitEncode / wall, writing, 100 * writing / wall);
+        fprintf(stderr, "pphap: timing: handing out frames: waiting for decoded frames %.2f s (%.0f%%), for room among the frames in progress %.2f s (%.0f%%)\n",
+                waitRead, 100 * waitRead / wall, waitRoom, 100 * waitRoom / wall);
+        fprintf(stderr, "pphap: timing: writer thread: waiting for the next encoded frame %.2f s (%.0f%%), writing %.2f s (%.0f%%)\n",
+                waitEncode, 100 * waitEncode / wall, writing, 100 * writing / wall);
         const std::string g = gpubc7::timingReport(wall);
         if (!g.empty()) fprintf(stderr, "pphap: timing: %s\n", g.c_str());
     }

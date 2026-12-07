@@ -1,6 +1,6 @@
 # PixelPress HAP changelog
 
-## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, timing report
+## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, timing report
 - **Frames go from ffmpeg's colour conversion to the encoder without being copied.** ppdecode 2 asks
   ffmpeg for its frames wrapped (`-c:v wrapped_avframe`) instead of copied into packets, and hands pphap
   a reference to each picture, which goes back to ffmpeg once the encoder has copied it. Two 33 MB copies
@@ -14,6 +14,16 @@
 - **`PPHAP_TIMING=1`**: a report of where an encode waits (for decoded frames, for encoded frames,
   writing) and, with the GPU, the time per GPU frame and how often every GPU slot was busy - to find
   what holds 4K Hap Q with the GPU near 47 fps.
+- **The file is written on its own thread.** Writing took 22-41% of the time on a laptop (on the thread
+  that hands frames to the encoders, so nothing new started while a frame was written); now new frames
+  keep being handed out while earlier ones are written, still in order.
+- **Smarter CPU / GPU split.** With `-gpu on`, a frame that found every GPU slot busy always went to the
+  CPU; on a laptop's Hap Q (CPU about 5x slower than the GPU) those slow CPU frames held up every frame
+  behind them, so "CPU + GPU" ran at 22 fps against 30 with the GPU alone. pphap now measures how long a
+  frame takes on each and, when a CPU frame would hold things up, waits for a GPU slot instead. Where the
+  CPU keeps up (e.g. Hap R on a desktop CPU), both still work at once. `PPHAP_GPU_SPLIT=always` gives the
+  old behaviour (tests). Which engine encodes a frame doesn't change Hap Q's bytes; the timing report
+  shows the measured frame times and how many frames waited.
 - ppdecode exports `pp_decode_run2` / `pp_decode_release` instead of `pp_decode_run` (pphap 1.6.0 with
   the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
   D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).
