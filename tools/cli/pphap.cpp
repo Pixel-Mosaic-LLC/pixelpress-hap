@@ -943,8 +943,20 @@ static const PpDecodeLib& ppDecodeLib()
     const char* envPath = getenv("PPHAP_PPDECODE");
 #if defined(_WIN32)
     const std::string path = envPath && *envPath ? std::string(envPath) : exeDir() + "\\ppdecode.dll";
+    // 1.7.0: no error box if Windows refuses the library (e.g. Smart App Control or a code-integrity policy
+    // blocking an unsigned DLL: "Bad Image", 0xc0e90002) - it waited for a click, so an unattended encode hung.
+    // pphap just uses the ffmpeg program instead.
+    DWORD oldMode = 0;
+    const BOOL quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &oldMode);
     HMODULE h = LoadLibraryExW(widen(path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!h) return lib;
+    const DWORD loadError = h ? 0 : GetLastError();
+    if (quiet) SetThreadErrorMode(oldMode, nullptr);
+    if (!h) {
+        if (fileExists(path))   // there, but Windows wouldn't load it
+            fprintf(stderr, "pphap: Windows did not load %s (error %lu, e.g. Smart App Control blocks unsigned files); "
+                            "decoding with the ffmpeg program instead\n", path.c_str(), (unsigned long)loadError);
+        return lib;
+    }
     lib.run = reinterpret_cast<decltype(lib.run)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_run2")));
     lib.release = reinterpret_cast<decltype(lib.release)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_release")));
     lib.stop = reinterpret_cast<decltype(lib.stop)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_stop")));
