@@ -69,7 +69,7 @@ extern "C" {
 }
 
 // which test build of a version this is (unreleased versions get several)
-#define PPHAP_BUILD_NOTE "test build of Dec 7 2026, b"
+#define PPHAP_BUILD_NOTE "test build of Dec 7 2026, c"
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
