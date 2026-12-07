@@ -233,14 +233,12 @@ uint32_t blockGroup()
 }
 // 1.7.0: Hap R "easy block" limit (PPHAP_GPU_BC7_EASY, squared error summed over a 4x4 block that a straight
 // colour line leaves; 0 = off): such blocks skip the partition search (see bc7_encode.comp)
+std::atomic<uint32_t> g_easyLimit{ 0 };   // set by pphap -gpu_quality (setBc7EasyLimit)
 uint32_t bc7EasyLimit()
 {
-    static const uint32_t v = [] {
-        const char* e = getenv("PPHAP_GPU_BC7_EASY");
-        const long x = e ? atol(e) : 0;
-        return uint32_t(std::min<long>(65535, std::max<long>(0, x)));
-    }();
-    return v;
+    if (const char* e = getenv("PPHAP_GPU_BC7_EASY"))   // tests
+        return uint32_t(std::min<long>(65535, std::max<long>(0, atol(e))));
+    return g_easyLimit.load();
 }
 uint32_t batchBlocks()
 {
@@ -389,7 +387,7 @@ private:
             vkFlushMappedMemoryRanges(device_, 1, &r);
         }
 
-        slots_.resize(kSlots);
+        slots_.resize(slotCount());
         for (auto& s : slots_) {
             s = std::make_unique<Slot>();
             if (!createSlot(*s)) return fail("GPU encoder buffers could not be set up");
@@ -720,8 +718,19 @@ private:
         anyFree_->notify_all();
     }
 
+public:
     // three frames in flight: one uploading, one on the GPU, one being read back
-    static const int kSlots = 3;
+    // (1.7.0 test setting PPHAP_GPU_SLOTS=1|2|3: fewer, to tell apart problems of frames sharing the GPU)
+    static int slotCount()
+    {
+        static const int n = [] {
+            const char* e = getenv("PPHAP_GPU_SLOTS");
+            const int v = e ? atoi(e) : 3;
+            return v >= 1 && v <= 3 ? v : 3;
+        }();
+        return n;
+    }
+private:
 
     bool ready_ = false;
     std::atomic<bool> failed_{ false };
@@ -978,7 +987,7 @@ private:
         }
         {   // 1.7.0: for the CPU / GPU split (3 slots a GPU)
             std::lock_guard<std::mutex> lock(g_split.m);
-            g_split.slots = std::max(1, int(devices_.size()) * 3);
+            g_split.slots = std::max(1, int(devices_.size()) * Device::slotCount());
         }
         for (auto& g : list_)
             if (std::find(use.begin(), use.end(), g.index) == use.end() && g.rank < 3) {
@@ -1092,6 +1101,7 @@ long long framesEncoded()
 }
 
 void setCpuHelp(bool on) { g_cpuHelp = on; }
+void setBc7EasyLimit(uint32_t limit) { g_easyLimit = std::min<uint32_t>(limit, 65535u); }
 bool cpuHelp() { return g_cpuHelp; }
 
 void setPipelineDepth(int frames)

@@ -92,6 +92,8 @@ std::string timingReport(double wallSeconds);
 void setPipelineDepth(int frames);
 // 1.7.0: whether frames that find every GPU slot busy go to the CPU (pphap measures which is faster)
 void setCpuHelp(bool on);
+// 1.7.0: Hap R GPU "easy block" limit (pphap -gpu_quality: fast = 16, best = 0; PPHAP_GPU_BC7_EASY overrides)
+void setBc7EasyLimit(uint32_t limit);
 bool cpuHelp();
 enum class Work { BC7 = 0, HapQ = 1, Hap = 2, HapAlpha = 3 };
 void noteCpuFrame(Work work, double seconds);

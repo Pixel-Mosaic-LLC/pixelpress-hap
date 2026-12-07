@@ -53,7 +53,11 @@
 - **Hap R, frames without alpha:** the partition search works in 3 channels instead of 4 (a second pipeline,
   picked per frame from an alpha check done while copying the frame in; same files on the test GPU).
   `PPHAP_GPU_BC7_OPAQUE=0` turns it off.
-- **Hap R "easy block" early exit** (experiment, `PPHAP_GPU_BC7_EASY=<limit>`, off by default): blocks a
+- **`-gpu_quality fast|best`** (Hap R on the GPU; the app's "Hap R on the GPU: Fast / Best" menu): fast, the
+  default, uses the "easy block" early exit below at limit 16 - kit 28 on an RTX 3060 laptop, 4K: 20.7 fps
+  instead of 15.0 (+38%), 48.55 dB instead of 48.96. best = the full search. The Adobe plugins keep the
+  full search. `PPHAP_GPU_SLOTS=1|2|3` (test): frames on the GPU at once.
+- **Hap R "easy block" early exit** (`PPHAP_GPU_BC7_EASY=<limit>` overrides -gpu_quality): blocks a
   straight colour line fits within the limit (squared error summed over the block) skip the partition
   search. 59% of a 4K test frame's blocks are within 16; measured on software Vulkan: limit 4 -0.02 dB,
   16 -0.08 dB, 32 -0.15 dB, shader time 19-34% lower.

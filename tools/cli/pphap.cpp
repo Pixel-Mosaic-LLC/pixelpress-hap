@@ -379,6 +379,7 @@ struct Options {
     std::string engine = "accurate";      // accurate | legacy (1.0 texture encoders)
     std::string gpu;                      // 1.2.0: auto | on | off (Hap R, Fast); "" = PPHAP_GPU or auto
     std::string gpuDevice;                // 1.4.0: names / #N / all; "" = PPHAP_GPU_DEVICE or the strongest GPU
+    std::string gpuQuality = "fast";      // 1.7.0: Hap R on the GPU: fast | best
     std::string hwdec;                    // 1.7.0: on / off; "" = PPHAP_HWDEC, else off
     std::string compressor = "snappy";  // 1.2.2: snappy (standard Hap) | gdeflate (PixelPress players only)
     int gdLevel = 6;
@@ -436,6 +437,9 @@ void usage()
 "  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
 "                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
 "                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
+"  -gpu_quality fast|best  1.7.0: Hap R on the GPU. fast (default): blocks a straight colour line already\n"
+"                       fits skip the partition search - ~1.4x faster, ~0.4 dB lower (RTX 3060, 4K);\n"
+"                       best: the full search\n"
 "  -hwdec on|off|auto   1.7.0: decode H.264 / HEVC / VP9 / AV1 sources with the graphics card's video decoder\n"
 "                       (the GPU -gpu would use; exact, so the files don't change). Needs ppdecode; other\n"
 "                       sources, or a card that can't, are decoded on the CPU. Default: PPHAP_HWDEC, else auto\n"
@@ -615,6 +619,10 @@ Options parse(int argc, char** argv)
         else if (a == "-engine") o.engine = need(i);
         else if (a == "-gpu") o.gpu = need(i);
         else if (a == "-gpu_device" || a == "-gpu_devices") o.gpuDevice = need(i);
+        else if (a == "-gpu_quality") {
+            o.gpuQuality = need(i);
+            if (o.gpuQuality != "fast" && o.gpuQuality != "best") die("-gpu_quality takes fast or best");
+        }
         else if (a == "-hwdec") {
             o.hwdec = need(i);
             if (o.hwdec != "on" && o.hwdec != "off" && o.hwdec != "auto") die("-hwdec takes on, off or auto");
@@ -1782,6 +1790,7 @@ int main(int argc, char** argv)
     }
     if (o.compressor == "gdeflate") { hapgd::setLevel(o.gdLevel); hapgd::setEnabled(true); }
     else if (o.compressor != "snappy") die("-compressor must be snappy or gdeflate");
+    gpubc7::setBc7EasyLimit(o.gpuQuality == "best" ? 0u : 16u);   // 1.7.0 (kit 28: 16 = +38%, -0.41 dB)
     enableQualityReport(o.psnr);
     // 1.7.0: each frame stays alive until its encode is done, so the GPU can read it straight from the decoder
     // (no RGBA copy first); only with the GPU on (PPHAP_KEEP_FRAMES=0: copy first, as 1.6.0)
