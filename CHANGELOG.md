@@ -37,6 +37,14 @@
   timestamps. Speed settings that can't change the output, for tests: `PPHAP_GPU_BATCH` (blocks per
   dispatch, 4096-131072, default 16384) and `PPHAP_GPU_GROUP` (threads per workgroup for Hap / Hap Alpha /
   Hap Q, 32 / 64 / 128, default 64). The Hap Q shader skips one exact division (1/scale) per candidate.
+- **CPU help is measured, not estimated** (replaces the frame-time rule above, after kit 26: on a laptop the
+  rule let the CPU take Hap Alpha frames that slowed everything else down). pphap encodes frames 0-111 on the
+  GPU only and 112-223 with the CPU helping, compares the write rate over a window inside each, and keeps the
+  faster for the rest (the CPU must add 5%). Clips under 260 frames stay GPU only. `PPHAP_GPU_SPLIT=always |
+  never` fixes it.
+- The copy of each frame into the GPU's upload buffer runs on all cores.
+- Hap R: `PPHAP_GPU_BC7_BLOCKS=2|4|8` blocks per workgroup (same output; more threads in flight on GPUs that
+  cap the workgroups per multiprocessor), for testing before it becomes the default.
 - ppdecode exports `pp_decode_run2` / `pp_decode_release` instead of `pp_decode_run` (pphap 1.6.0 with
   the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
   D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).

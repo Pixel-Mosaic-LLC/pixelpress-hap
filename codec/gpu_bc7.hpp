@@ -90,6 +90,9 @@ std::string timingReport(double wallSeconds);
 // frame took on the CPU after the GPU had no room. With these, a frame that finds every GPU slot busy waits
 // for one when encoding it on the CPU would hold up the frames behind it (PPHAP_GPU_SPLIT=always: never wait).
 void setPipelineDepth(int frames);
+// 1.7.0: whether frames that find every GPU slot busy go to the CPU (pphap measures which is faster)
+void setCpuHelp(bool on);
+bool cpuHelp();
 enum class Work { BC7 = 0, HapQ = 1, Hap = 2, HapAlpha = 3 };
 void noteCpuFrame(Work work, double seconds);
 

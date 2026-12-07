@@ -1,7 +1,7 @@
 // PixelPress HAP - BC7 (Hap R) encoder, GPU compute shader (Vulkan GLSL), cooperative version.
 // Written for PixelPress; partition/anchor tables are the BC7 format's own.
 //
-// 16 invocations work on one 4x4 block together (2 blocks per 32-wide workgroup):
+// 16 invocations work on one 4x4 block together (BPG blocks per workgroup, 2 unless the host says otherwise):
 //  1. the block goes to shared memory; every lane estimates 4 of the 64 two-subset partitions (and
 //     one of the 16 three-subset partitions): what a best-fit line through each subset leaves, plus
 //     the rounding to the mode's index levels along the block's principal axis
@@ -21,7 +21,8 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 32) in;
+// 1.7.0: blocks per workgroup is a specialization constant (the host sets the workgroup size to 16 x BPG)
+layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) readonly buffer Pixels { uint px[]; };     // RGBA8 (R in the low byte)
 layout(std430, binding = 1) writeonly buffer Blocks { uvec4 blocks[]; };
@@ -47,7 +48,7 @@ layout(push_constant) uniform Params {
 layout(std430, binding = 3) writeonly buffer Dbg { uint dbg[]; };   // the winner's error per block
 #endif
 
-const uint BPG = 2u;     // blocks per workgroup
+layout(constant_id = 1) const uint BPG = 2u;     // blocks per workgroup
 const uint MAXJ = 56u;   // jobs per block (opaque: 9 + 4*parts + 3*parts3 <= 53; alpha: 25 + 2*parts <= 41)
 const uint ALPHA_WEIGHT = 3u;   // alpha error weight in blocks with alpha (as the 1.2.0 shader)
 

@@ -1882,6 +1882,22 @@ int main(int argc, char** argv)
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
     };
 
+    // 1.7.0 (after kit 26): CPU help measured, not estimated. Frames that find every GPU slot busy go to the
+    // CPU or wait for the GPU; which is faster depends on everything else the cores do (decoding, copies,
+    // compression). So: frames 0-111 GPU only, 112-223 with the CPU helping; the write rate over frames 40-87
+    // and 176-223 (each window fully inside its phase, with every frame in progress from the same phase)
+    // decides, and the faster stays for the rest. Clips under 260 frames stay GPU only.
+    const int kTrialB = 112, kTrialEnd = 224, kWinA0 = 39, kWinA1 = 87, kWinB0 = 175, kWinB1 = 223;
+    const char* splitEnv = getenv("PPHAP_GPU_SPLIT");
+    const bool gpuOnlyEnv = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
+    const bool splitTrial = gpubc7::mode() != gpubc7::Mode::Off && !gpuOnlyEnv && !(splitEnv && *splitEnv) &&
+                            (src->totalFrames < 0 || src->totalFrames >= 260) && (o.maxFrames < 0 || o.maxFrames >= 260);
+    std::vector<double> writeTimes;           // seconds since start, frames 0 .. kTrialEnd - 1 (writer thread)
+    std::atomic<bool> splitDecided{ false };
+    double trialFpsA = 0, trialFpsB = 0;
+    if (gpubc7::mode() != gpubc7::Mode::Off && !(splitEnv && *splitEnv)) gpubc7::setCpuHelp(false);   // GPU first
+    const auto tStart = std::chrono::steady_clock::now();
+
     // 1.7.0: frames are written on their own thread, in order, so writing a frame (up to 40% of the time on a
     // laptop disk) never stops new frames from being handed to the encoders
     std::mutex qm;
@@ -1903,6 +1919,15 @@ int main(int argc, char** argv)
         bytesWritten += encoded.size();
         auto now = std::chrono::steady_clock::now();
         if (now - lastReport >= period) { lastReport = now; progress.emit(framesWritten, bytesWritten, false); }
+        if (splitTrial && framesWritten <= kTrialEnd) {
+            writeTimes.push_back(std::chrono::duration<double>(now - tStart).count());
+            if (framesWritten == kTrialEnd) {
+                trialFpsA = (kWinA1 - kWinA0) / std::max(1e-9, writeTimes[kWinA1] - writeTimes[kWinA0]);
+                trialFpsB = (kWinB1 - kWinB0) / std::max(1e-9, writeTimes[kWinB1] - writeTimes[kWinB0]);
+                gpubc7::setCpuHelp(trialFpsB > trialFpsA * 1.05);   // the CPU must add a clear 5%
+                splitDecided = true;
+            }
+        }
     };
     std::thread writerThread([&] {
         for (;;) {
@@ -1941,6 +1966,7 @@ int main(int argc, char** argv)
         auto tRead = std::chrono::steady_clock::now();
         while (!g_stop && (o.maxFrames < 0 || framesRead < o.maxFrames) && src->readFrame(frame)) {
             waitRead += secondsSince(tRead);
+            if (splitTrial && framesRead == kTrialB && !splitDecided) gpubc7::setCpuHelp(true);
             ++framesRead;
             std::unique_ptr<EncoderJob> job;
             {
@@ -1983,6 +2009,9 @@ int main(int argc, char** argv)
     }
 
     progress.emit(framesWritten, bytesWritten, true);
+    if (!o.quiet && splitDecided && gpubc7::framesEncoded() > 0)
+        fprintf(stderr, "pphap: GPU only %.1f fps, with the CPU helping %.1f fps: %s for the rest\n",
+                trialFpsA, trialFpsB, gpubc7::cpuHelp() ? "CPU helping" : "GPU only");
     if (timing && !o.quiet && framesWritten > 0) {
         const double wall = secondsSince(progress.start);
         fprintf(stderr, "pphap: timing: %.2f s for %lld frames (%.2f fps); frames in progress at most %zu\n",
