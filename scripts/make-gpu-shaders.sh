@@ -8,7 +8,9 @@ SRC=codec/shaders/bc7_encode.comp
 OUT=codec/gpu_bc7_spirv.h
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-glslangValidator -V --target-env vulkan1.0 -o "$TMP/bc7.spv" "$SRC" >/dev/null
+glslangValidator -V --target-env vulkan1.0 -o "$TMP/bc7f.spv" "$SRC" >/dev/null
+# 1.7.0: no fused multiply-adds anywhere (repeatable output on every driver)
+python3 scripts/spirv-no-contraction.py "$TMP/bc7f.spv" "$TMP/bc7.spv"
 if command -v spirv-val >/dev/null; then spirv-val --target-env vulkan1.0 "$TMP/bc7.spv"; fi
 python3 - "$TMP/bc7.spv" > "$TMP/h" <<'PY'
 import sys, struct

@@ -78,6 +78,11 @@ shared uvec2 sTIdx[BPG * 16u];
 
 
 // symmetric 4x4 matrix: diagonal d, upper triangle a = (01, 02, 03), b = (12, 13, 23)
+// 1.7.0: length / normalize written out, so every multiply and add in them is marked NoContraction too
+// (scripts/spirv-no-contraction.py); a driver's own expansion of the built-ins could fuse them differently
+float pLen(vec4 v) { return sqrt(dot(v, v)); }
+vec4 pNorm(vec4 v) { return v / sqrt(dot(v, v)); }
+
 struct Sym { vec4 d; vec3 a; vec3 b; };
 Sym symZero() { Sym m; m.d = vec4(0.0); m.a = vec3(0.0); m.b = vec3(0.0); return m; }
 void symAdd(inout Sym m, vec4 p) { m.d += p * p; m.a += p.x * p.yzw; m.b += vec3(p.y * p.z, p.y * p.w, p.z * p.w); }
@@ -352,9 +357,9 @@ void fitJob(uint base, JP j, uint iters)
     ivec4 flatPx = ivec4(round(mean));   // the subset's colour when it is flat (fitted channels)
     if (!isFlat) {
         vec4 axis = symStart(cov);
-        for (int it = 0; it < 4; ++it) { vec4 v = symMul(cov, axis); float l = length(v); if (l < 1e-6) break; axis = v / l; }
+        for (int it = 0; it < 4; ++it) { vec4 v = symMul(cov, axis); float l = pLen(v); if (l < 1e-6) break; axis = v / l; }
         if (dot(axis, axis) < 1e-12) axis = on;
-        axis = normalize(axis);
+        axis = pNorm(axis);
         float tmin = 1e9, tmax = -1e9;
         [[dont_unroll]] for (uint i = 0u; i < 16u; ++i) {
             if (((j.mask >> i) & 1u) == 0u) continue;
@@ -464,8 +469,8 @@ float residualOf(float n, vec4 s, Sym q)
     float tr = sc.d.x + sc.d.y + sc.d.z + sc.d.w;
     vec4 v = pSymStart(sc);
     if (dot(v, v) < 1e-12) return max(tr, 0.0);
-    for (int it = 0; it < 3; ++it) { vec4 w = pSymMul(sc, v); float l = length(w); if (l < 1e-6) break; v = w / l; }
-    v = normalize(v);
+    for (int it = 0; it < 3; ++it) { vec4 w = pSymMul(sc, v); float l = pLen(w); if (l < 1e-6) break; v = w / l; }
+    v = pNorm(v);
     return max(tr - dot(v, pSymMul(sc, v)), 0.0);
 }
 
@@ -667,8 +672,8 @@ void main()
         Sym sc = tQ; vec4 m = tS / 16.0;
         sc.d -= tS * m; sc.a -= tS.x * m.yzw; sc.b -= vec3(tS.y * m.z, tS.y * m.w, tS.z * m.w);
         vec4 axis = pSymStart(sc);
-        for (int it = 0; it < 4; ++it) { vec4 v = pSymMul(sc, axis); float l = length(v); if (l < 1e-6) break; axis = v / l; }
-        axis = dot(axis, axis) > 1e-12 ? normalize(axis) : vec4(0.0);
+        for (int it = 0; it < 4; ++it) { vec4 v = pSymMul(sc, axis); float l = pLen(v); if (l < 1e-6) break; axis = v / l; }
+        axis = dot(axis, axis) > 1e-12 ? pNorm(axis) : vec4(0.0);
         sT[base + lane] = dot(pixelRot(sPxF[base + lane], 0u) * on - m, axis);
         // 1.7.0 "easy" block: what a straight line through all 16 pixels leaves is within the limit (squared
         // error summed over the block). The partitioned modes can hardly beat modes 6 / 5 / 4 there, so the
