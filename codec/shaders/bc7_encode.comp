@@ -61,7 +61,10 @@ layout(std430, binding = 3) writeonly buffer Dbg { uint dbg[]; };   // the winne
 layout(constant_id = 1) const uint BPG = 2u;     // blocks per workgroup
 // 1.7.0: the host found every pixel of the frame opaque - the partition search then works in 3 channels
 layout(constant_id = 2) const bool OPAQ = false;
-const uint MAXJ = 56u;   // jobs per block (opaque: 9 + 4*parts + 3*parts3 <= 53; alpha: 25 + 2*parts <= 41)
+// jobs per block (opaque: 9 + 4*parts + 3*parts3; alpha: 25 + 2*parts). 1.7.0: set by the host from the
+// search settings (27 for the release ones, at most 56), so blocks hold no unused job slots in shared
+// memory (~28% less a block, more blocks at once); main() also clamps parts / parts3 to what fits
+layout(constant_id = 3) const uint MAXJ = 56u;
 const uint ALPHA_WEIGHT = 3u;   // alpha error weight in blocks with alpha (as the 1.2.0 shader)
 
 
@@ -684,7 +687,8 @@ void main()
     uint blk = min(block, pc.numBlocks - 1u);
     uint by = blk / pc.blocksX, bx = blk - by * pc.blocksX;
     uint base = jb * 16u, jbase = jb * MAXJ, tbase = jb * 16u;
-    uint parts = clamp(pc.parts & 0xFFFFu, 1u, 8u), parts3 = min(pc.parts3, 4u);
+    uint parts3 = min(min(pc.parts3, 4u), (MAXJ - 13u) / 3u);
+    uint parts = min(clamp(pc.parts & 0xFFFFu, 1u, 8u), min((MAXJ - 9u - 3u * parts3) / 4u, (MAXJ - 25u) / 2u));
     const float easyLimit = float(pc.parts >> 16u);
     uint iters = clamp(pc.iters & 15u, 1u, 4u), nudges = min(pc.nudges, 8u);
     gFastP = (pc.iters & 16u) != 0u;

@@ -444,13 +444,19 @@ private:
         sm.pCode = subgroupSize_ ? kSpvBC7EncodeSubgroups : kSpvBC7Encode;
         VkShaderModule mod;
         if (vkCreateShaderModule(device_, &sm, nullptr, &mod) != VK_SUCCESS) return false;
-        // (~3.2 KB of shared memory per block: fall back to 2 blocks where more don't fit)
+        // 1.7.0: job slots per block = the most jobs the search settings can list (see MAXJ in the shader)
+        uint32_t tp = TUNE_PARTS, tp3 = TUNE_PARTS3, ti = 0, tn = 0;
+        if (const char* t = getenv("PPHAP_GPU_TUNING")) sscanf(t, "%u,%u,%u,%u", &tp, &tp3, &ti, &tn);
+        tp = std::min(std::max(tp, 1u), 8u); tp3 = std::min(tp3, 4u);
+        const uint32_t maxj = std::max({ 27u, 9u + 4u * tp + 3u * tp3, 25u + 2u * tp });
+        // shared memory per block: 1368 bytes + 28 per job slot (~2.1 KB for 27 slots): fall back to fewer
+        // blocks a workgroup where more don't fit
         uint32_t bpg = bc7Blocks();
-        while (bpg > 2u && bpg * 3300u > maxShared_) bpg /= 2u;
+        while (bpg > 2u && bpg * (1368u + 28u * maxj + 64u) > maxShared_) bpg /= 2u;
         bc7Bpg_ = bpg;
-        uint32_t spec[3] = { 16 * bpg, bpg, 0 };   // workgroup size, blocks per workgroup, OPAQ (VkBool32)
-        VkSpecializationMapEntry me[3] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 } };
-        VkSpecializationInfo si{ 3, me, sizeof(spec), spec };
+        uint32_t spec[4] = { 16 * bpg, bpg, 0, maxj };   // workgroup size, blocks per workgroup, OPAQ (VkBool32), MAXJ
+        VkSpecializationMapEntry me[4] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
+        VkSpecializationInfo si{ 4, me, sizeof(spec), spec };
         VkComputePipelineCreateInfo cp{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
         cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
