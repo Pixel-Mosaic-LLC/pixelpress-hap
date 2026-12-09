@@ -79,15 +79,15 @@
   picked per frame from an alpha check done while copying the frame in; same files on the test GPU).
   `PPHAP_GPU_BC7_OPAQUE=0` turns it off.
 - **GPU encoding in the Adobe plugins.** After Effects (output module options) and Premiere (Advanced video):
-  "Use GPU" Off / On (default Off) and "Hap R on the GPU" Fast / Best (default Fast; greyed out while the
-  GPU is off). With it on, Hap R (Fast quality, the plugins' default), Hap Q, Hap and Hap Alpha are
+  "Use GPU" Off / On (default Off). With it on, Hap R (at Fast quality), Hap Q, Hap and Hap Alpha are
   encoded on the GPU with the most video memory; frames wait for the GPU rather than going to the CPU
   (`ppConfigurePluginGpu`), and a machine without a usable GPU encodes on the CPU as before. Settings and
   presets from earlier versions get the defaults.
-- **`-gpu_quality fast|best`** (Hap R on the GPU; the app's "Hap R on the GPU: Fast / Best" menu): fast, the
-  default, uses the "easy block" early exit below at limit 16 - kit 28 on an RTX 3060 laptop, 4K: 20.7 fps
-  instead of 15.0 (+38%), 48.55 dB instead of 48.96. best = the full search. The Adobe plugins keep the
-  full search. `PPHAP_GPU_SLOTS=1|2|3` (test): frames on the GPU at once.
+- **Hap R on the GPU is always Fast**: the "easy block" early exit below at limit 16 and one nudge round
+  (kit 39 on an RTX 3060 laptop, 4K: 21.3 fps, 48.42 dB - the CPU encoder's 48.46). A Fast / Best menu was
+  tried in the app and plugins and dropped: Best was 1.5x slower for +0.5 dB nobody sees. `-gpu_quality
+  best` (tests only) still gives the full search for comparisons. `PPHAP_GPU_SLOTS=1|2|3` (test): frames
+  on the GPU at once.
 - **Hap R "easy block" early exit** (`PPHAP_GPU_BC7_EASY=<limit>` overrides -gpu_quality): blocks a
   straight colour line fits within the limit (squared error summed over the block) skip the partition
   search. 59% of a 4K test frame's blocks are within 16; measured on software Vulkan: limit 4 -0.02 dB,

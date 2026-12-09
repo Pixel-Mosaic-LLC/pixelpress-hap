@@ -60,10 +60,9 @@ static void describeNoiseParam(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
     }
 }
 
-// PixelPress 1.7.0: GPU encoding - "Use GPU" Off / On (default Off) and "Hap R on the GPU" Fast / Best (default
-// Fast), dropdowns in the codec group like the noise. Presets made before 1.7.0 get them in postProcessParams.
+// PixelPress 1.7.0: GPU encoding - "Use GPU" Off / On (default Off), a dropdown in the codec group like the
+// noise. Presets made before 1.7.0 get it in postProcessParams.
 const char* const k_gpuParamName = "PPHAPGpu";
-const char* const k_gpuHapRParamName = "PPHAPGpuHapR";
 
 static void addMenuParam(PrSDKExportParamSuite* suite, csSDK_uint32 exID, csSDK_int32 group, const char* parent,
                          const char* name, int maxValue, int defaultValue)
@@ -122,20 +121,16 @@ static int getMenuSetting(PrSDKExportParamSuite* suite, csSDK_uint32 exID, const
 static void addGpuParams(PrSDKExportParamSuite* suite, csSDK_uint32 exID, csSDK_int32 group, const char* parent)
 {
     addMenuParam(suite, exID, group, parent, k_gpuParamName, 1, 0);
-    addMenuParam(suite, exID, group, parent, k_gpuHapRParamName, 1, 0);
 }
 
 static void describeGpuParams(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
 {
-    const bool gpuOn = getMenuSetting(suite, exID, k_gpuParamName, 1, 0) != 0;
     describeMenuParam(suite, exID, k_gpuParamName, STR_GPU, STR_GPU_TOOLTIP, { L"Off", L"On" }, false);
-    describeMenuParam(suite, exID, k_gpuHapRParamName, STR_GPU_HAPR, STR_GPU_HAPR_TOOLTIP, { L"Fast", L"Best" }, !gpuOn);
 }
 
-void getGpuSettings(PrSDKExportParamSuite* suite, csSDK_uint32 exID, bool& gpuOn, bool& hapRBest)
+bool getGpuSetting(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
 {
-    gpuOn = getMenuSetting(suite, exID, k_gpuParamName, 1, 0) != 0;
-    hapRBest = getMenuSetting(suite, exID, k_gpuHapRParamName, 1, 0) != 0;
+    return getMenuSetting(suite, exID, k_gpuParamName, 1, 0) != 0;
 }
 
 float getNoiseSetting(PrSDKExportParamSuite* suite, csSDK_uint32 exID)

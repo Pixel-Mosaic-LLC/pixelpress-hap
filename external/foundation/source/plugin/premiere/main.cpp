@@ -671,11 +671,10 @@ static void renderAndWriteAllVideo(exDoExportRec* exportInfoP, prMALError& error
     // dithers the step down to 8 bits
     const float noise = getNoiseSetting(settings->exportParamSuite, exID);
     {   // 1.7.0: GPU encoding
-        bool gpuOn = false, hapRBest = false;
-        getGpuSettings(settings->exportParamSuite, exID, gpuOn, hapRBest);
-        ppConfigurePluginGpu(gpuOn, hapRBest);
+        const bool gpuOn = getGpuSetting(settings->exportParamSuite, exID);
+        ppConfigurePluginGpu(gpuOn);
         if (gpuOn)
-            settings->logMessage(std::string("GPU encoding on (Hap R: ") + (hapRBest ? "Best" : "Fast") + ")");
+            settings->logMessage("GPU encoding on");
     }
     settings->deepFrames = noise > 0.f;
     if (noise > 0.f)

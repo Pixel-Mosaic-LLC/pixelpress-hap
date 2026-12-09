@@ -27,9 +27,7 @@ enum : int32_t {
     OUT_Noise_Menu = 9,          // PixelPress 1.3.1: 0-5 %
     OUT_Noise_Label = 10,
     OUT_Gpu_Menu = 11,           // PixelPress 1.7.0: Off / On
-    OUT_Gpu_Label = 12,
-    OUT_GpuHapR_Menu = 13,       // PixelPress 1.7.0: Hap R on the GPU: Fast / Best
-    OUT_GpuHapR_Label = 14
+    OUT_Gpu_Label = 12
 };
 
 
@@ -42,7 +40,7 @@ static LRESULT g_SubType = 0;
 static LRESULT g_Quality = 0;
 static LRESULT g_ChunkCount = 0;
 static float g_Noise = 0.f;
-static int g_Gpu = 0, g_GpuHapR = 0;
+static int g_Gpu = 0;
 
 static void fillMenu(HWND hwndDlg, int id, const char* const* labels, int count, int current)
 {
@@ -174,10 +172,7 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
                 }
                 {   // 1.7.0: GPU encoding
                     static const char* const gpu[] = { "Off", "On" };
-                    static const char* const hapr[] = { "Fast", "Best" };
                     fillMenu(hwndDlg, OUT_Gpu_Menu, gpu, 2, g_Gpu);
-                    fillMenu(hwndDlg, OUT_GpuHapR_Menu, hapr, 2, g_GpuHapR);
-                    EnableWindow(GetDlgItem(hwndDlg, OUT_GpuHapR_Menu), g_Gpu ? TRUE : FALSE);
                 }
             } while(0);
 
@@ -187,11 +182,6 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
 
         case WM_COMMAND: 
 			g_item_clicked = LOWORD(wParam);
-            if (LOWORD(wParam) == OUT_Gpu_Menu && HIWORD(wParam) == CBN_SELCHANGE) {   // 1.7.0
-                EnableWindow(GetDlgItem(hwndDlg, OUT_GpuHapR_Menu), readMenu(hwndDlg, OUT_Gpu_Menu, 0) ? TRUE : FALSE);
-                return TRUE;
-            }
-
             switch (LOWORD(wParam)) 
             { 
                 case OUT_OK: 
@@ -236,7 +226,6 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
                                 g_Noise = (float)SendMessage(menu, (UINT)CB_GETITEMDATA, (WPARAM)cur_sel, 0);
                         }
                         g_Gpu = readMenu(hwndDlg, OUT_Gpu_Menu, g_Gpu);              // 1.7.0
-                        g_GpuHapR = readMenu(hwndDlg, OUT_GpuHapR_Menu, g_GpuHapR);
 					}while(0);
 
 					//PostMessage((HWND)hwndDlg, WM_QUIT, (WPARAM)WA_ACTIVE, lParam);
@@ -249,10 +238,9 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
 } 
 
 bool
-ui_OutDialog(Codec4CC& subType, int& quality, int &chunkCount, float& noise, int& gpu, int& gpuHapR, void *platformSpecific)
+ui_OutDialog(Codec4CC& subType, int& quality, int &chunkCount, float& noise, int& gpu, void *platformSpecific)
 {
     g_Gpu = gpu;
-    g_GpuHapR = gpuHapR;
 	// set globals
     g_SubType = reinterpret_cast<DWORD&>(subType);
 	g_Quality = quality;
@@ -278,7 +266,6 @@ ui_OutDialog(Codec4CC& subType, int& quality, int &chunkCount, float& noise, int
             chunkCount = (int)g_ChunkCount;
         noise = g_Noise;
         gpu = g_Gpu;
-        gpuHapR = g_GpuHapR;
 
         return true;
 	}
