@@ -69,7 +69,7 @@ extern "C" {
 }
 
 // which test build of a version this is (unreleased versions get several)
-#define PPHAP_BUILD_NOTE "test build of Dec 9 2026, k"
+#define PPHAP_BUILD_NOTE "test build of Dec 9 2026, l"
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
@@ -440,8 +440,9 @@ void usage()
 "                       joins in; auto: for Hap R, the GPU joins in if a test before the first frame\n"
 "                       shows it adds speed (the others: as on). Also: PPHAP_GPU=off|auto|on\n"
 "  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
-"                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
-"                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
+"                       matches), #N (index from -list_gpus) or all. Default: the strongest GPU (a\n"
+"                       graphics card before integrated graphics, then the most video memory).\n"
+"                       Also: PPHAP_GPU_DEVICE=LIST\n"
 "  -gpu_quality fast|best  1.7.0, for tests: Hap R on the GPU is fast (the default: the CPU encoder's\n"
 "                       quality); best = the full search, ~1.5x slower for ~0.5 dB, for comparisons\n"
 "  -hwdec on|off|auto   1.7.0: decode H.264 / HEVC / VP9 / AV1 sources with the graphics card's video decoder\n"

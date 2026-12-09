@@ -164,6 +164,22 @@ uint32_t bc7Blocks()
 #define TUNE_NUDGES 2
 #define TUNE_NUDGES_FAST 1   // 1.7.0: Fast
 
+// PPHAP_GPU_TUNING="parts,parts3,iters,nudges" (development), read once; fields it leaves out keep the
+// defaults (Fast's nudge count)
+struct Tuning { bool set = false; uint32_t parts = TUNE_PARTS, parts3 = TUNE_PARTS3, iters = TUNE_ITERS, nudges = TUNE_NUDGES_FAST; };
+const Tuning& envTuning()
+{
+    static const Tuning t = [] {
+        Tuning r;
+        if (const char* e = getenv("PPHAP_GPU_TUNING")) {
+            r.set = true;
+            sscanf(e, "%u,%u,%u,%u", &r.parts, &r.parts3, &r.iters, &r.nudges);
+        }
+        return r;
+    }();
+    return t;
+}
+
 // BC7 partition and anchor tables (binding 2; = Tables in bc7_encode.comp)
 const uint32_t kTables[] = {
     // 2-subset partitions: bit i = subset of pixel i
@@ -305,7 +321,11 @@ public:
     // a frame this GPU can take: its pixels must fit in one storage buffer (some GPUs allow only 128 MB,
     // less than an 8K frame); a larger frame goes to the CPU instead
     bool can(Kind k) const { return k == Kind::BC7 || (k == Kind::HapQ ? hapqPipeline_ : bc1Pipeline_) != VK_NULL_HANDLE; }
-    bool fits(int w, int h) const { return uint64_t(w) * uint64_t(h) * 4u <= uint64_t(maxStorageRange_); }
+    // (1.7.0: the buffer holds the frame padded to whole 4x4 blocks, so that is what has to fit)
+    bool fits(int w, int h) const
+    {
+        return uint64_t((w + 3) & ~3) * uint64_t((h + 3) & ~3) * 4u <= uint64_t(maxStorageRange_);
+    }
     long long frames() const { return frames_; }
     const std::string& label() const { return label_; }
     uint32_t subgroupSize() const { return subgroupSize_; }
@@ -444,9 +464,9 @@ private:
         VkShaderModule mod;
         if (vkCreateShaderModule(device_, &sm, nullptr, &mod) != VK_SUCCESS) return false;
         // 1.7.0: job slots per block = the most jobs the search settings can list (see MAXJ in the shader)
-        uint32_t tp = TUNE_PARTS, tp3 = TUNE_PARTS3, ti = 0, tn = 0;
-        if (const char* t = getenv("PPHAP_GPU_TUNING")) sscanf(t, "%u,%u,%u,%u", &tp, &tp3, &ti, &tn);
-        tp = std::min(std::max(tp, 1u), 8u); tp3 = std::min(tp3, 4u);
+        const Tuning& tune = envTuning();
+        const uint32_t tp = std::min(std::max(tune.set ? tune.parts : uint32_t(TUNE_PARTS), 1u), 8u),
+                       tp3 = std::min(tune.set ? tune.parts3 : uint32_t(TUNE_PARTS3), 4u);
         const uint32_t maxj = std::max({ 27u, 9u + 4u * tp + 3u * tp3, 25u + 2u * tp });
         // shared memory per block: 1368 bytes + 28 per job slot (~2.1 KB for 27 slots): fall back to fewer
         // blocks a workgroup where more don't fit
@@ -670,8 +690,8 @@ private:
             // on an RTX 3060 Laptop (kit 39) 1 round was 12% faster for 0.13 dB (48.42 dB, the CPU encoder
             // 48.46; worst error unchanged at 44); no 3-subset search was faster still but doubled the worst error
             pc.nudges = thorough ? 8 : (bc7EasyLimit() > 0 ? TUNE_NUDGES_FAST : TUNE_NUDGES);
-            if (const char* t = getenv("PPHAP_GPU_TUNING"))   // development: "parts,parts3,iters,nudges"
-                sscanf(t, "%u,%u,%u,%u", &pc.parts, &pc.parts3, &pc.iters, &pc.nudges);
+            const Tuning& tune = envTuning();   // development: PPHAP_GPU_TUNING="parts,parts3,iters,nudges"
+            if (tune.set) { pc.parts = tune.parts; pc.parts3 = tune.parts3; pc.iters = tune.iters; pc.nudges = tune.nudges; }
             pc.parts = (pc.parts & 0xFFFFu) | (bc7EasyLimit() << 16);   // 1.7.0: "easy block" early exit
             if (opaqueFrame && bc7OpaquePipeline_) pipe = bc7OpaquePipeline_;   // 1.7.0: no alpha anywhere
         }
