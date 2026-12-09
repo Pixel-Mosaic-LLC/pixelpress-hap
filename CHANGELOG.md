@@ -1,6 +1,20 @@
 # PixelPress HAP changelog
 
 ## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
+- **Hap R on the GPU gives the same file every run.** On an RTX 3060 Laptop, 1.7.0 test builds gave
+  two slightly different versions of some frames from run to run (7-174 of 518,400 4K blocks, no
+  measurable picture difference): the driver may compile the shader into copies that round a few sums
+  differently, and blocks on a tie between two encodings then went either way. Every float operation in
+  the BC7 shader is now marked NoContraction (`scripts/spirv-no-contraction.py`, the same as GLSL
+  `precise`, which the Hap and Hap Q shaders already used), and length / normalize are written out.
+  Not yet confirmed on that card (kit 37).
+- **Hap R on the GPU in subgroups.** Where the GPU runs 16 or more lanes in step (NVIDIA, AMD, most
+  Intel), each block's 16 lanes wait only for each other (5 subgroup barriers instead of ~18 workgroup
+  barriers a block) and hand partition picks and the refinement's best try over directly (clustered
+  min / shuffle) instead of lane 0 scanning shared memory. Same choices, same tie-breaks: on lavapipe
+  at 16 and 32 lanes the files are byte for byte those of the shared-memory shader. Vulkan 1.1 is asked
+  for where available; other GPUs keep the shared-memory shader; `PPHAP_GPU_SUBGROUPS=0` forces it.
+  The GPU line says "Hap R in N-lane subgroups" when it is used. Speed on real cards: kit 37.
 - **Frames go from ffmpeg's colour conversion to the encoder without being copied.** ppdecode 2 asks
   ffmpeg for its frames wrapped (`-c:v wrapped_avframe`) instead of copied into packets, and hands pphap
   a reference to each picture, which goes back to ffmpeg once the encoder has copied it. Two 33 MB copies
