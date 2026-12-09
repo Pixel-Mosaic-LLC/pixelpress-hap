@@ -1,6 +1,11 @@
 # PixelPress HAP changelog
 
 ## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
+- **Hap R on the GPU, Fast: one endpoint-nudge round instead of two.** Kit 39 (RTX 3060 Laptop, 4K, 10
+  settings): 21.3 fps instead of 19.0 (+12%) for 48.42 dB instead of 48.55 (the CPU encoder: 48.46 dB),
+  worst channel error unchanged at 44 (CPU 59). Best keeps two rounds and no early exit (14.2 fps,
+  48.96 dB). Turning off the 3-subset search was faster still (up to 33.7 fps) but more than doubled the
+  worst error (108-113), so it stays on.
 - **Hap R on the GPU gives the same file every run.** On an RTX 3060 Laptop, 1.7.0 test builds gave
   two slightly different versions of some frames from run to run (7-174 of 518,400 4K blocks, no
   measurable picture difference): the driver may compile the shader into copies that round a few sums

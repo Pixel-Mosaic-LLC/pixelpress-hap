@@ -163,6 +163,7 @@ uint32_t bc7Blocks()
 #define TUNE_PARTS3 1
 #define TUNE_ITERS 17   // 1 pass, p-bits by estimate (+16): measured on an RTX A4000 ~30% faster for ~0.05 dB
 #define TUNE_NUDGES 2
+#define TUNE_NUDGES_FAST 1   // 1.7.0: Fast
 
 // BC7 partition and anchor tables (binding 2; = Tables in bc7_encode.comp)
 const uint32_t kTables[] = {
@@ -659,7 +660,10 @@ private:
             pc.parts = thorough ? 8 : TUNE_PARTS;     // 2-subset partitions tried for modes 1 / 3 / 7
             pc.parts3 = thorough ? 4 : TUNE_PARTS3;   // 3-subset partitions tried for mode 0
             pc.iters = thorough ? 3 : TUNE_ITERS;     // least-squares passes per candidate (+16: p-bits by estimate)
-            pc.nudges = thorough ? 8 : TUNE_NUDGES;   // rounds of +-1 endpoint search on the winner
+            // rounds of +-1 endpoint search on the winner. 1.7.0: Fast (early exit on) does 1 round, Best 2 -
+            // on an RTX 3060 Laptop (kit 39) 1 round was 12% faster for 0.13 dB (48.42 dB, the CPU encoder
+            // 48.46; worst error unchanged at 44); no 3-subset search was faster still but doubled the worst error
+            pc.nudges = thorough ? 8 : (bc7EasyLimit() > 0 ? TUNE_NUDGES_FAST : TUNE_NUDGES);
             if (const char* t = getenv("PPHAP_GPU_TUNING"))   // development: "parts,parts3,iters,nudges"
                 sscanf(t, "%u,%u,%u,%u", &pc.parts, &pc.parts3, &pc.iters, &pc.nudges);
             pc.parts = (pc.parts & 0xFFFFu) | (bc7EasyLimit() << 16);   // 1.7.0: "easy block" early exit
