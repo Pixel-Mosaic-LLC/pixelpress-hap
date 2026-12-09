@@ -69,7 +69,7 @@ extern "C" {
 }
 
 // which test build of a version this is (unreleased versions get several)
-#define PPHAP_BUILD_NOTE "test build of Dec 8 2026, h"
+#define PPHAP_BUILD_NOTE "test build of Dec 8 2026, j"
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
@@ -114,7 +114,12 @@ FILE* fopenUtf8(const std::string& path, const char* mode)
 [[noreturn]] void die(const std::string& msg)
 {
     fprintf(stderr, "pphap: %s\n", msg.c_str());
-    exit(1);
+    // 1.7.0: out at once, without exit()'s clean-up: die() can come while the decoder's thread is still in
+    // ppdecode, and on Windows exit() then unloads DLLs under the loader lock - a hang instead of an error
+    // for an unattended encode. Nothing needs it: output goes out here, files and pipes close with the process
+    // (the ffmpeg process, if any, then stops on its broken pipe).
+    fflush(nullptr);
+    _Exit(1);
 }
 
 bool fileExists(const std::string& p)
@@ -438,8 +443,8 @@ void usage()
 "                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
 "                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
 "  -gpu_quality fast|best  1.7.0: Hap R on the GPU. fast (default): blocks a straight colour line already\n"
-"                       fits skip the partition search - ~1.4x faster, ~0.4 dB lower (RTX 3060, 4K);\n"
-"                       best: the full search\n"
+"                       fits skip the partition search, one refinement round - ~1.5x faster than best,\n"
+"                       ~0.5 dB lower, the CPU encoder's quality (RTX 3060, 4K); best: the full search\n"
 "  -hwdec on|off|auto   1.7.0: decode H.264 / HEVC / VP9 / AV1 sources with the graphics card's video decoder\n"
 "                       (the GPU -gpu would use; exact, so the files don't change). Needs ppdecode; other\n"
 "                       sources, or a card that can't, are decoded on the CPU. Default: PPHAP_HWDEC, else auto\n"
@@ -1790,7 +1795,7 @@ int main(int argc, char** argv)
     }
     if (o.compressor == "gdeflate") { hapgd::setLevel(o.gdLevel); hapgd::setEnabled(true); }
     else if (o.compressor != "snappy") die("-compressor must be snappy or gdeflate");
-    gpubc7::setBc7EasyLimit(o.gpuQuality == "best" ? 0u : 16u);   // 1.7.0 (kit 28: 16 = +38%, -0.41 dB)
+    gpubc7::setBc7EasyLimit(o.gpuQuality == "best" ? 0u : 16u);   // 1.7.0: fast = 16 (and one nudge round), kits 28 / 39
     enableQualityReport(o.psnr);
     // 1.7.0: each frame stays alive until its encode is done, so the GPU can read it straight from the decoder
     // (no RGBA copy first); only with the GPU on (PPHAP_KEEP_FRAMES=0: copy first, as 1.6.0)
@@ -1887,7 +1892,6 @@ int main(int argc, char** argv)
         if (freeRam > 0) memBudget = std::max<size_t>(size_t(1) << 30, std::min<size_t>(memBudget, size_t(freeRam / 4)));
     }
     const size_t maxInFlight = std::max<size_t>(4, std::min(size_t(nThreads) * 2, memBudget / (frameBytes * 2 + 1)));
-    gpubc7::setPipelineDepth(int(maxInFlight));   // 1.7.0: for deciding when the CPU should help the GPU
     src = std::make_unique<PrefetchSource>(std::move(src), std::max<size_t>(2, std::min<size_t>(8, (size_t(512) << 20) / (frameBytes + 1))));
     std::deque<std::future<std::vector<uint8_t>>> inFlight;
     std::mutex encMutex;   // encoder->create() is not assumed thread safe
@@ -2023,10 +2027,12 @@ int main(int argc, char** argv)
         writer->flush();
         writer->writeTrailer();
         writer->close();
-    } catch (const std::exception& e) {
+    } catch (...) {   // (any exception: the writer thread must be joined either way)
         finishWriter();
         while (!inFlight.empty()) { try { inFlight.front().get(); } catch (...) {} inFlight.pop_front(); }
-        fprintf(stderr, "\npphap: error: %s\n", e.what());
+        std::string what = "unknown error";
+        try { throw; } catch (const std::exception& e) { what = e.what(); } catch (...) {}
+        fprintf(stderr, "\npphap: error: %s\n", what.c_str());
         exitCode = 1;
     }
 

@@ -54,7 +54,6 @@ struct Split {
     double gpuSec[4] = { 0, 0, 0, 0 }, cpuSec[4] = { 0, 0, 0, 0 };   // smoothed time per frame, by Work
     long long gpuN[4] = { 0, 0, 0, 0 }, cpuN[4] = { 0, 0, 0, 0 };
     long long waited[4] = { 0, 0, 0, 0 };                // frames that waited for the GPU instead
-    int depth = 16;                                      // frames in progress (pphap sets it)
     int slots = 3;                                       // GPU slots in all, all GPUs
 };
 Split g_split;
@@ -69,7 +68,7 @@ inline void noteTime(double* avg, long long* n, int k, double sec)
 // cores), so pphap measures it: GPU only for a stretch, then with the CPU helping, and keeps the faster
 // (setCpuHelp). PPHAP_GPU_SPLIT=always / never fixes it.
 std::atomic<bool> g_cpuHelp{ true };
-bool cpuWouldStall(int)
+bool cpuWouldStall()
 {
     static const char* fixed = getenv("PPHAP_GPU_SPLIT");
     if (fixed && std::string(fixed) == "always") return false;
@@ -152,8 +151,8 @@ uint32_t bc7Blocks()
 {
     static const uint32_t b = [] {
         const char* e = getenv("PPHAP_GPU_BC7_BLOCKS");
-        const long v = e ? atol(e) : 8;   // (after kit 27: 8 fastest on an RTX 3060, and 2 = one warp per
-        return (v == 2 || v == 4 || v == 8) ? uint32_t(v) : 8u;   //  workgroup gave different files run to run)
+        const long v = e ? atol(e) : 8;   // (after kit 27: 8 fastest on an RTX 3060)
+        return (v == 2 || v == 4 || v == 8) ? uint32_t(v) : 8u;
     }();
     return b;
 }
@@ -236,11 +235,11 @@ uint32_t blockGroup()
 }
 // 1.7.0: Hap R "easy block" limit (PPHAP_GPU_BC7_EASY, squared error summed over a 4x4 block that a straight
 // colour line leaves; 0 = off): such blocks skip the partition search (see bc7_encode.comp)
-std::atomic<uint32_t> g_easyLimit{ 0 };   // set by pphap -gpu_quality (setBc7EasyLimit)
+std::atomic<uint32_t> g_easyLimit{ 0 };   // set by pphap -gpu_quality and the plugins (setBc7EasyLimit)
 uint32_t bc7EasyLimit()
 {
-    if (const char* e = getenv("PPHAP_GPU_BC7_EASY"))   // tests
-        return uint32_t(std::min<long>(65535, std::max<long>(0, atol(e))));
+    static const char* e = getenv("PPHAP_GPU_BC7_EASY");   // tests
+    if (e) return uint32_t(std::min<long>(65535, std::max<long>(0, atol(e))));
     return g_easyLimit.load();
 }
 uint32_t batchBlocks()
@@ -466,7 +465,8 @@ private:
         cp.layout = pipeLayout_;
         const VkResult r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cp, nullptr, &pipeline_);
         // 1.7.0: the same shader for frames without alpha (3-channel partition search); optional
-        if (r == VK_SUCCESS && !(getenv("PPHAP_GPU_BC7_OPAQUE") && *getenv("PPHAP_GPU_BC7_OPAQUE") == '0')) {
+        const char* opaqueEnv = getenv("PPHAP_GPU_BC7_OPAQUE");   // (tests: 0 = off)
+        if (r == VK_SUCCESS && !(opaqueEnv && *opaqueEnv == '0')) {
             spec[2] = 1;
             if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cp, nullptr, &bc7OpaquePipeline_) != VK_SUCCESS)
                 bc7OpaquePipeline_ = VK_NULL_HANDLE;
@@ -855,7 +855,7 @@ public:
             // every slot busy: the CPU takes this frame - unless the CPU is so much slower that it would
             // hold up the frames behind it (1.7.0); then this frame waits for a slot
             if (anyReady && !waiting) {
-                if (cpuWouldStall(workOf(job))) {
+                if (cpuWouldStall()) {
                     waiting = true;
                     std::lock_guard<std::mutex> lock(g_split.m);
                     g_split.waited[workOf(job)]++;
@@ -1142,14 +1142,14 @@ long long framesEncoded()
 }
 
 void setCpuHelp(bool on) { g_cpuHelp = on; }
+bool gpuOnly()
+{
+    static const bool on = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
+    return on;
+}
 void setBc7EasyLimit(uint32_t limit) { g_easyLimit = std::min<uint32_t>(limit, 65535u); }
 bool cpuHelp() { return g_cpuHelp; }
 
-void setPipelineDepth(int frames)
-{
-    std::lock_guard<std::mutex> lock(g_split.m);
-    g_split.depth = std::max(1, frames);
-}
 
 void noteCpuFrame(Work work, double seconds)
 {
@@ -1173,7 +1173,7 @@ std::string timingReport(double wallSeconds)
         r += b;
     }
     std::lock_guard<std::mutex> lock(g_split.m);
-    static const char* names[4] = { "BC7", "Hap Q", "Hap", "Hap Alpha" };
+    static const char* names[4] = { "Hap R", "Hap Q", "Hap", "Hap Alpha" };
     for (int k = 0; k < 4; ++k)
         if (g_split.gpuN[k] > 0 && (g_split.cpuN[k] > 0 || g_split.waited[k] > 0)) {
             snprintf(b, sizeof(b), "; %s frame time: GPU %.0f ms (%d slots), CPU %.0f ms; %lld frames waited for the GPU instead of the CPU",

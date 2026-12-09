@@ -16,7 +16,7 @@
 #define STR_GPU                         L"Use GPU"
 #define STR_GPU_TOOLTIP                 L"Encode on the graphics card (Hap R at Fast quality, Hap Q, Hap and Hap Alpha); the same files as the CPU except Hap R. Off by default."
 #define STR_GPU_HAPR                    L"Hap R on the GPU"
-#define STR_GPU_HAPR_TOOLTIP            L"Fast (default): about 1.4x faster, a little lower quality (about 0.4 dB). Best: the full search."
+#define STR_GPU_HAPR_TOOLTIP            L"Fast (default): about 1.5x faster than Best, the same quality as the CPU encoder. Best: the full search, a little higher quality."
 #define STR_QUALITY						L"Quality"
 #define STR_FRAME_RATE					L"Frame Rate (fps)"
 #define STR_FRAME_RATE_10				L"10"

@@ -1,7 +1,7 @@
 // PixelPress HAP - BC7 (Hap R) encoder, GPU compute shader (Vulkan GLSL), cooperative version.
 // Written for PixelPress; partition/anchor tables are the BC7 format's own.
 //
-// 16 invocations work on one 4x4 block together (BPG blocks per workgroup, 2 unless the host says otherwise):
+// 16 invocations work on one 4x4 block together (BPG blocks per workgroup: the host's choice, 8 by default):
 //  1. the block goes to shared memory; every lane estimates 4 of the 64 two-subset partitions (and
 //     one of the 16 three-subset partitions): what a best-fit line through each subset leaves, plus
 //     the rounding to the mode's index levels along the block's principal axis
@@ -17,6 +17,10 @@
 // A block of one colour skips the partition estimates and tries only modes 6 and 5; a flat subset
 // is scored once for its single colour instead of pixel by pixel.
 // Control flow around barriers depends only on push constants, never on pixel data.
+// 1.7.0: every float operation is built NoContraction (scripts/spirv-no-contraction.py, as GLSL "precise"),
+// so every driver rounds the same way and the output is the same every run. Fast (early exit > 0): blocks
+// a straight colour line already fits skip steps 1-2's partitions and modes 0 / 1 / 3 / 7, and the host
+// asks for one round of step 5 instead of two.
 // Opaque blocks always decode to alpha exactly 255 (alpha endpoints forced to the top code).
 #version 450
 #extension GL_EXT_control_flow_attributes : require

@@ -265,7 +265,7 @@ private:
 			if (!gpuTriedThisFrame()) {
 				gpubc7::Source s;
 				s.data = in_rgba; s.stride = size_t(frameSize().width) * 4; s.w = frameSize().width; s.h = frameSize().height;
-				if (gpubc7::encodeBC7(s, outputBuffer.data(), gpuOnly())) return;   // (the GPU pads the frame)
+				if (gpubc7::encodeBC7(s, outputBuffer.data(), gpubc7::gpuOnly())) return;   // (the GPU pads the frame)
 			}
 			// 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
 			const auto t0 = std::chrono::steady_clock::now();
@@ -281,15 +281,9 @@ private:
 	{
 		if (quality_ != kSquishEncoderFastQuality || gpubc7::mode() == gpubc7::Mode::Off || !useGpu()) return false;
 		outputBuffer.resize(size());
-		return gpubc7::encodeBC7(src, outputBuffer.data(), gpuOnly());
+		return gpubc7::encodeBC7(src, outputBuffer.data(), gpubc7::gpuOnly());
 	}
 
-	// PPHAP_GPU_ONLY=1 (tests): every frame waits for the GPU
-	static bool gpuOnly()
-	{
-		static const bool on = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
-		return on;
-	}
 
 	// the frame padded to whole 4x4 blocks by repeating the last column / row (as the CPU path does).
 	// One converter serves frames encoded on several threads at once, so the buffer is per thread.

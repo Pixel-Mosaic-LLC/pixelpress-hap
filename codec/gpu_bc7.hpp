@@ -86,19 +86,20 @@ long long framesEncoded();
 std::string framesPerGpu();
 // 1.7.0 (PPHAP_TIMING): average time per GPU frame and how often every slot was busy; "" if none
 std::string timingReport(double wallSeconds);
-// 1.7.0: the CPU / GPU split. pphap says how many frames can be in progress; the encoders say how long a
-// frame took on the CPU after the GPU had no room. With these, a frame that finds every GPU slot busy waits
-// for one when encoding it on the CPU would hold up the frames behind it (PPHAP_GPU_SPLIT=always: never wait).
-void setPipelineDepth(int frames);
-// 1.7.0: whether frames that find every GPU slot busy go to the CPU (pphap measures which is faster)
+// 1.7.0: the CPU / GPU split: whether frames that find every GPU slot busy go to the CPU or wait for a slot
+// (pphap measures which is faster; the plugins wait; PPHAP_GPU_SPLIT=always / never fixes it)
 void setCpuHelp(bool on);
 // 1.7.0: Hap R GPU "easy block" limit (pphap -gpu_quality: fast = 16, best = 0; PPHAP_GPU_BC7_EASY overrides)
 void setBc7EasyLimit(uint32_t limit);
 bool cpuHelp();
+// the time a frame took on the CPU after the GPU had no room (for the PPHAP_TIMING report)
 enum class Work { BC7 = 0, HapQ = 1, Hap = 2, HapAlpha = 3 };
 void noteCpuFrame(Work work, double seconds);
+// PPHAP_GPU_ONLY=1 (tests): every frame the GPU can take waits for it instead of going to the CPU
+bool gpuOnly();
 
-// 3-subset modes (BC7 modes 0 and 2): rarely chosen, about 2x the GPU time. Off by default.
+// tests: the deepest Hap R search (8 partitions, 4 three-subset, 3 passes, 8 nudge rounds; clamped to the
+// job slots the shader was set up with). Off by default; not used by pphap or the plugins.
 void setThorough(bool on);
 
 } // namespace gpubc7

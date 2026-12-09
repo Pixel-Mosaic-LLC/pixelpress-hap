@@ -1,6 +1,11 @@
 # PixelPress HAP changelog
 
 ## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
+- **An error now ends pphap at once.** `die()` (bad input, output that can't be created, ...) used
+  `exit()`, which on Windows unloads DLLs while the decoder's thread may still be in ppdecode: an error
+  could hang an unattended encode instead of returning exit code 1. It now flushes its output and ends
+  the process directly (`_Exit`). The frame loop also catches any exception (not only std ones), so the
+  writer thread is always joined.
 - **Hap R on the GPU, Fast: one endpoint-nudge round instead of two.** Kit 39 (RTX 3060 Laptop, 4K, 10
   settings): 21.3 fps instead of 19.0 (+12%) for 48.42 dB instead of 48.55 (the CPU encoder: 48.46 dB),
   worst channel error unchanged at 44 (CPU 59). Best keeps two rounds and no early exit (14.2 fps,

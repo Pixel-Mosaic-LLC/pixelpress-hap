@@ -126,11 +126,14 @@ uint32_t bc1Level(int quality)
 
 uint32_t bc4SearchRadius(int quality) { return quality >= 2 ? 5 : (quality == 1 ? 3 : 2); }
 
-// PPHAP_GPU_ONLY=1 (tests): every GPU-capable frame waits for the GPU instead of going to the CPU
-bool gpuOnly()
+using gpubc7::gpuOnly;
+
+// an RGBA frame (rows packed) as the GPU encoder takes it
+gpubc7::Source rgbaSource(const uint8_t* rgba, int w, int h)
 {
-    static const bool on = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
-    return on;
+    gpubc7::Source s;
+    s.data = rgba; s.stride = size_t(w) * 4; s.w = w; s.h = h;
+    return s;
 }
 
 double secondsSince(std::chrono::steady_clock::time_point t0)
@@ -149,7 +152,7 @@ private:
     {
         if (gpubc7::mode() != gpubc7::Mode::Off) {
             out.resize(size());
-            if (!gpuTriedThisFrame() && gpubc7::encodeDxt(rgbaSource(rgba), out.data(), false, int(level_), 0, gpuOnly())) return;
+            if (!gpuTriedThisFrame() && gpubc7::encodeDxt(rgbaSource(rgba, frameSize().width, frameSize().height), out.data(), false, int(level_), 0, gpuOnly())) return;
             const auto t0 = std::chrono::steady_clock::now();
             encodeCpu(rgba, out);
             gpubc7::noteCpuFrame(gpubc7::Work::Hap, secondsSince(t0));
@@ -174,12 +177,6 @@ private:
             rgbcx::encode_bc1(level, dst, px, true, false);
         });
     }
-    gpubc7::Source rgbaSource(const uint8_t* rgba) const
-    {
-        gpubc7::Source s;
-        s.data = rgba; s.stride = size_t(frameSize().width) * 4; s.w = frameSize().width; s.h = frameSize().height;
-        return s;
-    }
     uint32_t level_;
 };
 
@@ -192,9 +189,7 @@ private:
     {
         if (gpubc7::mode() != gpubc7::Mode::Off) {
             out.resize(size());
-            gpubc7::Source s;
-            s.data = rgba; s.stride = size_t(frameSize().width) * 4; s.w = frameSize().width; s.h = frameSize().height;
-            if (!gpuTriedThisFrame() && gpubc7::encodeDxt(s, out.data(), true, int(level_), int(rad_), gpuOnly())) return;
+            if (!gpuTriedThisFrame() && gpubc7::encodeDxt(rgbaSource(rgba, frameSize().width, frameSize().height), out.data(), true, int(level_), int(rad_), gpuOnly())) return;
             const auto t0 = std::chrono::steady_clock::now();
             encodeCpu(rgba, out);
             gpubc7::noteCpuFrame(gpubc7::Work::HapAlpha, secondsSince(t0));
@@ -483,9 +478,7 @@ private:
         // whenever every GPU is busy, so both work at once (1.7.0: the GPU pads the frame itself)
         if (gpubc7::mode() != gpubc7::Mode::Off) {
             out.resize(size());
-            gpubc7::Source s;
-            s.data = rgba; s.stride = size_t(w) * 4; s.w = w; s.h = h;
-            if (!gpuTriedThisFrame() && gpubc7::encodeHapQ(s, out.data(), effort_, int(yRad_), gpuOnly())) return;
+            if (!gpuTriedThisFrame() && gpubc7::encodeHapQ(rgbaSource(rgba, w, h), out.data(), effort_, int(yRad_), gpuOnly())) return;
             // 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
             const auto t0 = std::chrono::steady_clock::now();
             convertCpu(rgba, ycocg, out);
