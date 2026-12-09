@@ -107,6 +107,8 @@ inline long long nowNs()
 
 #define PP_VK_DECLARE(name) PFN_##name name = nullptr;
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
+// 1.7.0: Vulkan 1.1 where the driver has it (subgroup properties for the BC7 subgroup shader)
+PFN_vkGetPhysicalDeviceProperties2 g_getProps2 = nullptr;
 PP_VK_GLOBAL(PP_VK_DECLARE)
 PP_VK_INSTANCE(PP_VK_DECLARE)
 PP_VK_DEVICE(PP_VK_DECLARE)
@@ -306,6 +308,7 @@ public:
     bool fits(int w, int h) const { return uint64_t(w) * uint64_t(h) * 4u <= uint64_t(maxStorageRange_); }
     long long frames() const { return frames_; }
     const std::string& label() const { return label_; }
+    uint32_t subgroupSize() const { return subgroupSize_; }
     const std::string& why() const { return why_; }
 
     // a free slot, or nullptr when all of this GPU's slots are busy (or it failed)
@@ -366,6 +369,21 @@ private:
         queueFamily_ = bestQueue;
 
         maxShared_ = props.limits.maxComputeSharedMemorySize;
+        // 1.7.0: the BC7 subgroup shader where the GPU runs 16+ lanes in step and has the operations it
+        // uses (clustered min, shuffle) in compute shaders; PPHAP_GPU_SUBGROUPS=0 keeps the other one
+        subgroupSize_ = 0;
+        if (g_getProps2 && props.apiVersion >= VK_API_VERSION_1_1) {
+            VkPhysicalDeviceSubgroupProperties sg{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+            VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+            p2.pNext = &sg;
+            g_getProps2(phys_, &p2);
+            const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+                                                VK_SUBGROUP_FEATURE_CLUSTERED_BIT;
+            const char* e = getenv("PPHAP_GPU_SUBGROUPS");
+            if (sg.subgroupSize >= 16 && sg.subgroupSize % 16 == 0 && (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (sg.supportedOperations & need) == need && !(e && *e == '0'))
+                subgroupSize_ = sg.subgroupSize;
+        }
         if (!createPipelines()) return fail("GPU encoder shaders could not be set up");
         if (have.shaderFloat64) createHapQPipeline();   // optional: without it Hap Q stays on the CPU
         if (have.shaderFloat64 && !getenv("PPHAP_GPU_NO_HAP")) createBc1Pipeline();   // 1.7.0: Hap / Hap Alpha (likewise)
@@ -420,8 +438,8 @@ private:
         if (vkCreatePipelineLayout(device_, &pl, nullptr, &pipeLayout_) != VK_SUCCESS) return false;
 
         VkShaderModuleCreateInfo sm{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-        sm.codeSize = sizeof(kSpvBC7Encode);
-        sm.pCode = kSpvBC7Encode;
+        sm.codeSize = subgroupSize_ ? sizeof(kSpvBC7EncodeSubgroups) : sizeof(kSpvBC7Encode);
+        sm.pCode = subgroupSize_ ? kSpvBC7EncodeSubgroups : kSpvBC7Encode;
         VkShaderModule mod;
         if (vkCreateShaderModule(device_, &sm, nullptr, &mod) != VK_SUCCESS) return false;
         // (~3.2 KB of shared memory per block: fall back to 2 blocks where more don't fit)
@@ -754,6 +772,7 @@ private:
     VkPipeline bc7OpaquePipeline_ = VK_NULL_HANDLE;   // 1.7.0: Hap R for frames without alpha
     bool stampsOk_ = false;
     uint32_t maxShared_ = 16384, bc7Bpg_ = 2;
+    uint32_t subgroupSize_ = 0;   // 1.7.0: lanes in step when the BC7 subgroup shader is used, else 0
     float stampPeriod_ = 1.0f;
     Slot::Buf tables_;
     std::vector<std::unique_ptr<Slot>> slots_;
@@ -855,6 +874,11 @@ private:
         VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
         app.pApplicationName = "PixelPress HAP";
         app.apiVersion = VK_API_VERSION_1_0;
+        {   // 1.7.0: ask for 1.1 when the loader has it (a 1.0 loader has no vkEnumerateInstanceVersion)
+            auto enumVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion");
+            uint32_t iv = 0;
+            if (enumVersion && enumVersion(&iv) == VK_SUCCESS && iv >= VK_API_VERSION_1_1) app.apiVersion = VK_API_VERSION_1_1;
+        }
         VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         ici.pApplicationInfo = &app;
         // MoltenVK (Mac) is a "portability" driver that only shows up when asked for
@@ -875,6 +899,8 @@ private:
         if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) { problem_ = "Vulkan instance could not be created"; return; }
 #define PP_VK_LOAD_INSTANCE(name) name = (PFN_##name)vkGetInstanceProcAddr(instance_, #name);
         PP_VK_INSTANCE(PP_VK_LOAD_INSTANCE)
+        if (app.apiVersion >= VK_API_VERSION_1_1)
+            g_getProps2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceProperties2");
         if (!vkCreateDevice || !vkGetDeviceProcAddr) { problem_ = "Vulkan loader incomplete"; return; }
         // device functions through the loader, so that they work for every GPU (not only the first)
 #define PP_VK_LOAD_DEVICE(name) name = (PFN_##name)vkGetInstanceProcAddr(instance_, #name); if (!name) { problem_ = "Vulkan driver lacks " #name; return; }
@@ -982,7 +1008,11 @@ private:
             char label[300];
             snprintf(label, sizeof(label), "%s (%.0f GB, Vulkan %s)", g.name.c_str(), double(g.vramBytes) / double(1ull << 30), g.vulkan.c_str());
             auto d = std::make_unique<Device>(phys_[size_t(i)], uint32_t(g.queue), label, &anyFreeMutex_, &anyFree_);
-            if (d->ready()) { used += (used.empty() ? "" : " + ") + std::string(label); devices_.push_back(std::move(d)); }
+            if (d->ready()) {
+                std::string l = label;
+                if (d->subgroupSize()) { l.pop_back(); l += ", Hap R in " + std::to_string(d->subgroupSize()) + "-lane subgroups)"; }
+                used += (used.empty() ? "" : " + ") + l; devices_.push_back(std::move(d));
+            }
             else why += std::string(why.empty() ? "" : "; ") + g.name + ": " + d->why();
         }
         {   // 1.7.0: for the CPU / GPU split (3 slots a GPU)

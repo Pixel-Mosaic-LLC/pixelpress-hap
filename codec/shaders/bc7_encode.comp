@@ -20,6 +20,16 @@
 // Opaque blocks always decode to alpha exactly 255 (alpha endpoints forced to the top code).
 #version 450
 #extension GL_EXT_control_flow_attributes : require
+#ifdef SUBGROUPS
+// 1.7.0 subgroup version (built with -DSUBGROUPS, used where a GPU runs 16 or more lanes in step):
+// each block's 16 lanes are one cluster of a subgroup, so they wait only for each other (subgroup
+// barriers instead of workgroup barriers) and hand values over directly (clustered min / shuffle)
+// instead of lane 0 scanning shared memory. Every choice is made exactly as in the shared-memory
+// version (same values, same tie-breaks), so the output is the same, byte for byte.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // 1.7.0: blocks per workgroup is a specialization constant (the host sets the workgroup size to 16 x BPG)
 layout(local_size_x_id = 0) in;
@@ -75,6 +85,33 @@ shared uint  sTQ0[BPG * 16u];
 shared uint  sTQ1[BPG * 16u];
 shared uint  sTP[BPG * 16u];
 shared uvec2 sTIdx[BPG * 16u];
+#ifdef SUBGROUPS
+shared uint  sSgBad;                 // 1 = some lane's subgroup does not line up with its block
+
+// lane 0's scan over estimates (lowest value below 3.4e38, the earliest on a tie) as a sortable key:
+// equal floats give equal keys (-0 = +0), unusable values (NaN, >= 3.4e38) the largest
+uint estKey(float v)
+{
+    if (!(v < 3.4e38)) return 0xFFFFFFFFu;
+    uint b = floatBitsToUint(v == 0.0 ? 0.0 : v);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+// the cluster's lowest estimate: each lane holds n of them, estimate number lane + 16 * t in e[t];
+// returns its number (0 if none is usable, as the scan) and takes it out of the running
+uint pickLowest(inout float e[4], uint n, uint lane)
+{
+    uint bk = 0xFFFFFFFFu, bp = 0xFFFFFFFFu;
+    for (uint t = 0u; t < n; ++t) { uint k = estKey(e[t]); if (k < bk) { bk = k; bp = lane + 16u * t; } }
+    uint mk = subgroupClusteredMin(bk, 16u);
+    uint mp = subgroupClusteredMin(bk == mk ? bp : 0xFFFFFFFFu, 16u);
+    if (mk == 0xFFFFFFFFu) mp = 0u;
+    if ((mp & 15u) == lane) e[mp >> 4u] = 3.5e38;
+    return mp;
+}
+#define SG_SYNC() if (SG) subgroupBarrier(); else barrier()
+#else
+#define SG_SYNC() barrier()
+#endif
 
 
 // symmetric 4x4 matrix: diagonal d, upper triangle a = (01, 02, 03), b = (12, 13, 23)
@@ -654,9 +691,20 @@ void main()
 
     // ---- 1. load; estimate partitions
     uint v = px[(by * 4u + (lane >> 2u)) * pc.width + bx * 4u + (lane & 3u)];
+#ifdef SUBGROUPS
+    // the subgroup path needs each block's 16 lanes to be lanes 16k..16k+15 of one subgroup; decided
+    // for the whole workgroup (its barriers must match), once
+    if (gl_LocalInvocationID.x == 0u) sSgBad = 0u;
+    barrier();
+    if (gl_SubgroupSize < 16u || (gl_SubgroupSize & 15u) != 0u ||
+        gl_SubgroupInvocationID != gl_LocalInvocationID.x % gl_SubgroupSize) sSgBad = 1u;
+#endif
     sPx[base + lane] = v;
     sPxF[base + lane] = vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u));
     barrier();
+#ifdef SUBGROUPS
+    const bool SG = sSgBad == 0u;
+#endif
     bool opaque = true, blockFlat = true, easy = false;
     for (uint i = 0u; i < 16u; ++i) {
         if (!OPAQ && (sPx[base + i] >> 24u) != 255u) opaque = false;
@@ -684,15 +732,22 @@ void main()
             if (left <= easyLimit) easy = true;
         }
     }
-    barrier();
+    SG_SYNC();
     const bool skipParts = blockFlat || easy;
+#ifdef SUBGROUPS
+    float rEst[4], rEstB[4], rEst3[4];
+    for (uint t = 0u; t < 4u; ++t) { rEst[t] = 3.5e38; rEstB[t] = 3.5e38; rEst3[t] = 3.5e38; }
+#endif
     for (uint t = 0u; t < 4u && !skipParts; ++t) {
         uint p = lane + 16u * t;
         // modes 1 (3-bit indices) / 7 (2-bit) and 3 (2-bit)
         float e2, e3;
         estimatePart(base, kPart2[p], on, tN, tS, tQ, opaque, e2, e3);
-        sEst[jb * 64u + p] = e3;
-        sEstB[jb * 64u + p] = e2;
+#ifdef SUBGROUPS
+        rEst[t] = e3; rEstB[t] = e2;
+        if (!SG)
+#endif
+        { sEst[jb * 64u + p] = e3; sEstB[jb * 64u + p] = e2; }
     }
     if (opaque && parts3 > 0u && !skipParts) {
         uint ma = mask3(lane, 1u), mb = mask3(lane, 2u);
@@ -702,8 +757,24 @@ void main()
         sums(base, mb, on);
         e += residualOf(gN, gS, gQ) + residualOf(tN - gN, tS - gS, symSub(tQ, gQ));
         e += quantErr(base, ma, 7.0) + quantErr(base, mb, 7.0) + quantErr(base, ~(ma | mb) & 0xFFFFu, 7.0);
+#ifdef SUBGROUPS
+        rEst3[0] = e;
+        if (!SG)
+#endif
         sEst3[jb * 16u + lane] = e;
     }
+#ifdef SUBGROUPS
+    // the partitions lane 0 would pick, chosen by the whole cluster
+    uint pickA[8], pickB[8], pick3[4];
+    if (SG) {
+        for (uint t = 0u; t < (skipParts ? 0u : parts); ++t) {
+            pickA[t] = pickLowest(rEst, 4u, lane);
+            pickB[t] = pickLowest(rEstB, 4u, lane);
+        }
+        if (opaque && want(0u) && !skipParts)
+            for (uint t = 0u; t < parts3; ++t) pick3[t] = pickLowest(rEst3, 1u, lane);
+    } else
+#endif
     barrier();
 
     // ---- 2. lane 0 lists the jobs (each candidate's jobs are consecutive)
@@ -721,12 +792,18 @@ void main()
                     sJob[jbase + n++] = jobDesc(4u, 1u, r, s, 0u, cand++);
                 }
         for (uint t = 0u; t < (skipParts ? 0u : parts); ++t) {
-            uint part = 0u, partB = 0u; float lowest = 3.4e38, lowestB = 3.4e38;
+            uint part = 0u, partB = 0u;
+#ifdef SUBGROUPS
+            if (SG) { part = pickA[t]; partB = pickB[t]; } else
+#endif
+            {
+            float lowest = 3.4e38, lowestB = 3.4e38;
             for (uint p = 0u; p < 64u; ++p) {
                 if (sEst[jb * 64u + p] < lowest) { lowest = sEst[jb * 64u + p]; part = p; }
                 if (sEstB[jb * 64u + p] < lowestB) { lowestB = sEstB[jb * 64u + p]; partB = p; }
             }
             sEst[jb * 64u + part] = 3.5e38; sEstB[jb * 64u + partB] = 3.5e38;
+            }
             if (opaque) {
                 if (want(1u)) {
                     sJob[jbase + n++] = jobDesc(1u, 0u, 0u, 0u, part, cand);
@@ -743,16 +820,22 @@ void main()
         }
         if (opaque && want(0u) && !skipParts)
             for (uint t = 0u; t < parts3; ++t) {
-                uint part = 0u; float lowest = 3.4e38;
+                uint part = 0u;
+#ifdef SUBGROUPS
+                if (SG) part = pick3[t]; else
+#endif
+                {
+                float lowest = 3.4e38;
                 for (uint p = 0u; p < 16u; ++p) if (sEst3[jb * 16u + p] < lowest) { lowest = sEst3[jb * 16u + p]; part = p; }
                 sEst3[jb * 16u + part] = 3.5e38;
+                }
                 for (uint s = 0u; s < 3u; ++s) sJob[jbase + n++] = jobDesc(0u, s, 0u, 0u, part, cand);
                 cand++;
             }
         if (n == 0u) sJob[jbase + n++] = jobDesc(6u, 0u, 0u, 0u, 0u, cand++);   // (test bench filters only)
         sNJob[jb] = n;
     }
-    barrier();
+    SG_SYNC();
 
     // ---- 3. fit the jobs
     uint nj = sNJob[jb];
@@ -762,7 +845,7 @@ void main()
         sJErr[jbase + ji] = rErr; sJQ0[jbase + ji] = rQ0; sJQ1[jbase + ji] = rQ1;
         sJP[jbase + ji] = rP; sJIdx[jbase + ji] = rIdx;
     }
-    barrier();
+    SG_SYNC();
 
     // ---- 4. lane 0 picks the best candidate
     if (lane == 0u) {
@@ -776,54 +859,106 @@ void main()
         sWin[jb * 2u] = bestFirst; sWin[jb * 2u + 1u] = bestCount;
         sGo[jb * 3u] = 1u; sGo[jb * 3u + 1u] = 1u; sGo[jb * 3u + 2u] = 1u;
     }
-    barrier();
+    SG_SYNC();
 
     // ---- 5. improve the winner: one +-1 step / p-bit flip per lane, keep the best, repeat
     uint wFirst = sWin[jb * 2u], wCount = sWin[jb * 2u + 1u];
-    for (uint s = 0u; s < 3u; ++s) {
-        bool doIt = s < wCount;
-        uint ji = jbase + wFirst + min(s, wCount - 1u);
-        JP j = jobParams(sJob[ji], opaque);
-        for (uint round = 0u; round < nudges; ++round) {
-            uint curErr = sJErr[ji], cq0 = sJQ0[ji], cq1 = sJQ1[ji], cp = sJP[ji];
-            uint bErr = 0xFFFFFFFFu, bq0 = cq0, bq1 = cq1, bp = cp; uvec2 bIdx = uvec2(0u);
-            // a round after one that found nothing would start from the same codes and find
-            // nothing again: skip its work (the barriers stay, so control flow stays uniform)
-            if (doIt && curErr > 0u && sGo[jb * 3u + s] != 0u) {
-                // lane = endpoint (bit 3), channel (bits 1-2), direction (bit 0); in formats without
-                // alpha the alpha lanes flip p-bits instead (lane 6: p0, lane 7: p1)
-                uint t = lane, q0 = cq0, q1 = cq1, p = cp;
-                uint ep = t >> 3u, c = (t >> 1u) & 3u;
-                bool ok;
-                if (c == 3u && j.cw.w == 0u && (j.force & 8u) == 0u) {
-                    ok = j.pmode != 0u && !j.pForce && (t == 6u || (t == 7u && j.pmode == 2u));
-                    p ^= j.pmode == 1u ? 3u : (t == 6u ? 1u : 2u);
-                } else {
-                    int dlt = (t & 1u) != 0u ? 1 : -1;
-                    int q = int(gq(ep == 0u ? q0 : q1, c)) + dlt;
-                    ok = comp(j.cw, c) != 0u && q >= 0 && q <= int(maxCode(j));
-                    if (ok) { if (ep == 0u) q0 = sq(q0, c, uint(q)); else q1 = sq(q1, c, uint(q)); }
+#ifdef SUBGROUPS
+    if (SG) {
+        // the same rounds with the subset's codes in registers and the best try handed over directly
+        // (lowest error, the lowest lane on a tie, as lane 0's scan): no barriers
+        for (uint s = 0u; s < 3u; ++s) {
+            bool doIt = s < wCount;
+            uint ji = jbase + wFirst + min(s, wCount - 1u);
+            JP j = jobParams(sJob[ji], opaque);
+            uint curErr = sJErr[ji], cq0 = sJQ0[ji], cq1 = sJQ1[ji], cp = sJP[ji]; uvec2 cIdx = sJIdx[ji];
+            bool go = true;
+            for (uint round = 0u; round < nudges; ++round) {
+                uint bErr = 0xFFFFFFFFu, bq0 = cq0, bq1 = cq1, bp = cp; uvec2 bIdx = uvec2(0u);
+                if (doIt && curErr > 0u && go) {
+                    // lane = endpoint (bit 3), channel (bits 1-2), direction (bit 0); in formats without
+                    // alpha the alpha lanes flip p-bits instead (lane 6: p0, lane 7: p1)
+                    uint t = lane, q0 = cq0, q1 = cq1, p = cp;
+                    uint ep = t >> 3u, c = (t >> 1u) & 3u;
+                    bool ok;
+                    if (c == 3u && j.cw.w == 0u && (j.force & 8u) == 0u) {
+                        ok = j.pmode != 0u && !j.pForce && (t == 6u || (t == 7u && j.pmode == 2u));
+                        p ^= j.pmode == 1u ? 3u : (t == 6u ? 1u : 2u);
+                    } else {
+                        int dlt = (t & 1u) != 0u ? 1 : -1;
+                        int q = int(gq(ep == 0u ? q0 : q1, c)) + dlt;
+                        ok = comp(j.cw, c) != 0u && q >= 0 && q <= int(maxCode(j));
+                        if (ok) { if (ep == 0u) q0 = sq(q0, c, uint(q)); else q1 = sq(q1, c, uint(q)); }
+                    }
+                    if (ok) {
+                        uvec2 idx = uvec2(0u);
+                        uint err = assign(base, j, reconEP(q0, p & 1u, j), reconEP(q1, p >> 1u, j), idx);
+                        if (err < bErr) { bErr = err; bq0 = q0; bq1 = q1; bp = p; bIdx = idx; }
+                    }
                 }
-                if (ok) {
-                    uvec2 idx = uvec2(0u);
-                    uint err = assign(base, j, reconEP(q0, p & 1u, j), reconEP(q1, p >> 1u, j), idx);
-                    if (err < bErr) { bErr = err; bq0 = q0; bq1 = q1; bp = p; bIdx = idx; }
+                uint me = subgroupClusteredMin(bErr, 16u);
+                uint bl = subgroupClusteredMin(bErr == me ? lane : 16u, 16u);
+                uint src = (gl_SubgroupInvocationID & ~15u) + bl;
+                uint wq0 = subgroupShuffle(bq0, src), wq1 = subgroupShuffle(bq1, src), wp = subgroupShuffle(bp, src);
+                uvec2 wIdx = subgroupShuffle(bIdx, src);
+                if (doIt) {
+                    bool improved = me < curErr;
+                    if (improved) { curErr = me; cq0 = wq0; cq1 = wq1; cp = wp; cIdx = wIdx; }
+                    go = improved;
                 }
             }
-            sTErr[tbase + lane] = bErr; sTQ0[tbase + lane] = bq0; sTQ1[tbase + lane] = bq1;
-            sTP[tbase + lane] = bp; sTIdx[tbase + lane] = bIdx;
-            barrier();
-            if (lane == 0u && doIt) {
-                uint bl = 0u;
-                for (uint l = 1u; l < 16u; ++l) if (sTErr[tbase + l] < sTErr[tbase + bl]) bl = l;
-                bool improved = sTErr[tbase + bl] < curErr;
-                if (improved) {
-                    sJErr[ji] = sTErr[tbase + bl]; sJQ0[ji] = sTQ0[tbase + bl]; sJQ1[ji] = sTQ1[tbase + bl];
-                    sJP[ji] = sTP[tbase + bl]; sJIdx[ji] = sTIdx[tbase + bl];
-                }
-                sGo[jb * 3u + s] = improved ? 1u : 0u;
+            if (lane == 0u && doIt) {   // step 6 is lane 0's too: no barrier needed
+                sJErr[ji] = curErr; sJQ0[ji] = cq0; sJQ1[ji] = cq1; sJP[ji] = cp; sJIdx[ji] = cIdx;
             }
-            barrier();
+        }
+    } else
+#endif
+    {
+        for (uint s = 0u; s < 3u; ++s) {
+            bool doIt = s < wCount;
+            uint ji = jbase + wFirst + min(s, wCount - 1u);
+            JP j = jobParams(sJob[ji], opaque);
+            for (uint round = 0u; round < nudges; ++round) {
+                uint curErr = sJErr[ji], cq0 = sJQ0[ji], cq1 = sJQ1[ji], cp = sJP[ji];
+                uint bErr = 0xFFFFFFFFu, bq0 = cq0, bq1 = cq1, bp = cp; uvec2 bIdx = uvec2(0u);
+                // a round after one that found nothing would start from the same codes and find
+                // nothing again: skip its work (the barriers stay, so control flow stays uniform)
+                if (doIt && curErr > 0u && sGo[jb * 3u + s] != 0u) {
+                    // lane = endpoint (bit 3), channel (bits 1-2), direction (bit 0); in formats without
+                    // alpha the alpha lanes flip p-bits instead (lane 6: p0, lane 7: p1)
+                    uint t = lane, q0 = cq0, q1 = cq1, p = cp;
+                    uint ep = t >> 3u, c = (t >> 1u) & 3u;
+                    bool ok;
+                    if (c == 3u && j.cw.w == 0u && (j.force & 8u) == 0u) {
+                        ok = j.pmode != 0u && !j.pForce && (t == 6u || (t == 7u && j.pmode == 2u));
+                        p ^= j.pmode == 1u ? 3u : (t == 6u ? 1u : 2u);
+                    } else {
+                        int dlt = (t & 1u) != 0u ? 1 : -1;
+                        int q = int(gq(ep == 0u ? q0 : q1, c)) + dlt;
+                        ok = comp(j.cw, c) != 0u && q >= 0 && q <= int(maxCode(j));
+                        if (ok) { if (ep == 0u) q0 = sq(q0, c, uint(q)); else q1 = sq(q1, c, uint(q)); }
+                    }
+                    if (ok) {
+                        uvec2 idx = uvec2(0u);
+                        uint err = assign(base, j, reconEP(q0, p & 1u, j), reconEP(q1, p >> 1u, j), idx);
+                        if (err < bErr) { bErr = err; bq0 = q0; bq1 = q1; bp = p; bIdx = idx; }
+                    }
+                }
+                sTErr[tbase + lane] = bErr; sTQ0[tbase + lane] = bq0; sTQ1[tbase + lane] = bq1;
+                sTP[tbase + lane] = bp; sTIdx[tbase + lane] = bIdx;
+                barrier();
+                if (lane == 0u && doIt) {
+                    uint bl = 0u;
+                    for (uint l = 1u; l < 16u; ++l) if (sTErr[tbase + l] < sTErr[tbase + bl]) bl = l;
+                    bool improved = sTErr[tbase + bl] < curErr;
+                    if (improved) {
+                        sJErr[ji] = sTErr[tbase + bl]; sJQ0[ji] = sTQ0[tbase + bl]; sJQ1[ji] = sTQ1[tbase + bl];
+                        sJP[ji] = sTP[tbase + bl]; sJIdx[ji] = sTIdx[tbase + bl];
+                    }
+                    sGo[jb * 3u + s] = improved ? 1u : 0u;
+                }
+                barrier();
+            }
         }
     }
 
