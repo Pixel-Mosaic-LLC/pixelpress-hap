@@ -369,8 +369,9 @@ private:
         queueFamily_ = bestQueue;
 
         maxShared_ = props.limits.maxComputeSharedMemorySize;
-        // 1.7.0: the BC7 subgroup shader where the GPU runs 16+ lanes in step and has the operations it
-        // uses (clustered min, shuffle) in compute shaders; PPHAP_GPU_SUBGROUPS=0 keeps the other one
+        // 1.7.0: the BC7 subgroup shader (same output) where the GPU runs 16+ lanes in step and has the
+        // operations it uses (clustered min, shuffle) in compute shaders - only with PPHAP_GPU_SUBGROUPS=1:
+        // on an RTX 3060 Laptop it was ~5% slower than the shared-memory shader (kit 37)
         subgroupSize_ = 0;
         if (g_getProps2 && props.apiVersion >= VK_API_VERSION_1_1) {
             VkPhysicalDeviceSubgroupProperties sg{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
@@ -381,7 +382,7 @@ private:
                                                 VK_SUBGROUP_FEATURE_CLUSTERED_BIT;
             const char* e = getenv("PPHAP_GPU_SUBGROUPS");
             if (sg.subgroupSize >= 16 && sg.subgroupSize % 16 == 0 && (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
-                (sg.supportedOperations & need) == need && !(e && *e == '0'))
+                (sg.supportedOperations & need) == need && e && *e == '1')
                 subgroupSize_ = sg.subgroupSize;
         }
         if (!createPipelines()) return fail("GPU encoder shaders could not be set up");

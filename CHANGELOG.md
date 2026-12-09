@@ -7,14 +7,15 @@
   differently, and blocks on a tie between two encodings then went either way. Every float operation in
   the BC7 shader is now marked NoContraction (`scripts/spirv-no-contraction.py`, the same as GLSL
   `precise`, which the Hap and Hap Q shaders already used), and length / normalize are written out.
-  Not yet confirmed on that card (kit 37).
-- **Hap R on the GPU in subgroups.** Where the GPU runs 16 or more lanes in step (NVIDIA, AMD, most
-  Intel), each block's 16 lanes wait only for each other (5 subgroup barriers instead of ~18 workgroup
-  barriers a block) and hand partition picks and the refinement's best try over directly (clustered
-  min / shuffle) instead of lane 0 scanning shared memory. Same choices, same tie-breaks: on lavapipe
-  at 16 and 32 lanes the files are byte for byte those of the shared-memory shader. Vulkan 1.1 is asked
-  for where available; other GPUs keep the shared-memory shader; `PPHAP_GPU_SUBGROUPS=0` forces it.
-  The GPU line says "Hap R in N-lane subgroups" when it is used. Speed on real cards: kit 37.
+  Confirmed on that card (kits 37, 38: 3 runs each identical as default, minimal and Best), for about
+  2-3% of Hap R GPU speed.
+- **Hap R subgroup shader, off by default (`PPHAP_GPU_SUBGROUPS=1` to try it).** Where the GPU runs 16
+  or more lanes in step, each block's 16 lanes wait only for each other and hand partition picks and the
+  refinement's best try over directly (clustered min / shuffle) instead of lane 0 scanning shared
+  memory. Same choices, same tie-breaks: byte for byte the shared-memory shader's files (lavapipe at 16
+  and 32 lanes; RTX 3060 Laptop). It was ~5% slower on the RTX 3060 Laptop (more registers per lane),
+  so it stays a test option. Vulkan 1.1 is asked for where available; the GPU line says "Hap R in
+  N-lane subgroups" when it is used.
 - **Frames go from ffmpeg's colour conversion to the encoder without being copied.** ppdecode 2 asks
   ffmpeg for its frames wrapped (`-c:v wrapped_avframe`) instead of copied into packets, and hands pphap
   a reference to each picture, which goes back to ffmpeg once the encoder has copied it. Two 33 MB copies

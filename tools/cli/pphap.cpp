@@ -69,7 +69,7 @@ extern "C" {
 }
 
 // which test build of a version this is (unreleased versions get several)
-#define PPHAP_BUILD_NOTE "test build of Dec 8 2026, e (Hap R subgroups, no fused multiply-adds)"
+#define PPHAP_BUILD_NOTE "test build of Dec 8 2026, f (no fused multiply-adds in Hap R)"
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
