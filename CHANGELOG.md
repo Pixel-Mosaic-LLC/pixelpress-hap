@@ -3,12 +3,12 @@
 ## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
   never made GPU encoding faster (Hap R: 535 ms a frame on the CPU, ~19 ms of GPU work), while the trial
-  cost speed (Hap Q 62 fps instead of 80) and made Hap R files differ from run to run. With the GPU on,
+  cost speed and made Hap R files differ from run to run. With the GPU on,
   frames now wait for it; the CPU takes only frames no GPU can take. `PPHAP_GPU_SPLIT=trial` still runs
   the measured trial (for testing on many-core workstations); `always` / `never` as before.
-  Kit 41 on the RTX 3080, 4K, against 1.6.0: Hap 57 -> 98 fps, Hap Alpha 55 -> 90, Hap Q 47 -> ~80 (GPU
-  only), Hap R 40 -> ~51; Hap / Hap Alpha / Hap Q files identical to the CPU encoder's, Hap R the same
-  every run (48.42 dB).
+  Kits 41 / 42 on the RTX 3080, 4K, against 1.6.0: Hap 57 -> 97 fps, Hap Alpha 55 -> 90, Hap Q 47 -> 64,
+  Hap R 40 -> 51; Hap / Hap Alpha / Hap Q files identical to the CPU encoder's, Hap R the same every run
+  (48.42 dB).
 - **GPU frame-size check counts the padding.** A frame goes to a GPU only if it fits in one of that GPU's
   storage buffers (some allow 128 MB, about an 8K frame); the check used the frame's own size, but the
   buffer holds it padded to whole 4x4 blocks, so a frame just under the limit could overrun it. Checked:
