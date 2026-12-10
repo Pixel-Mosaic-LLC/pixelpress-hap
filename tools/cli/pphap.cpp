@@ -68,7 +68,6 @@ extern "C" {
 #include <libavutil/log.h>
 }
 
-// which test build of a version this is (unreleased versions get several)
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
