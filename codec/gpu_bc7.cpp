@@ -66,7 +66,8 @@ inline void noteTime(double* avg, long long* n, int k, double sec)
 // 1.7.0 (after kit 26): whether a frame that finds every GPU slot busy goes to the CPU. Comparing frame
 // times can't see what CPU frames cost the rest of the work (decoding, copies, compression share the
 // cores), so pphap measures it: GPU only for a stretch, then with the CPU helping, and keeps the faster
-// (setCpuHelp). PPHAP_GPU_SPLIT=always / never fixes it.
+// (setCpuHelp). PPHAP_GPU_SPLIT=always / never fixes it. Release default: no trial, GPU only (pphap,
+// kit 41); PPHAP_GPU_SPLIT=trial runs it.
 std::atomic<bool> g_cpuHelp{ true };
 bool cpuWouldStall()
 {

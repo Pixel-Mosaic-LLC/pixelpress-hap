@@ -69,7 +69,6 @@ extern "C" {
 }
 
 // which test build of a version this is (unreleased versions get several)
-#define PPHAP_BUILD_NOTE "test build of Dec 9 2026, l"
 #ifndef PPHAP_VERSION
 #define PPHAP_VERSION "1.2.1"
 #endif
@@ -595,7 +594,7 @@ Options parse(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "-help" || a == "--help") { usage(); exit(0); }
-        else if (a == "-version" || a == "--version") { printf("pphap %s (%s)\n", PPHAP_VERSION, PPHAP_BUILD_NOTE); exit(0); }
+        else if (a == "-version" || a == "--version") { printf("pphap %s\n", PPHAP_VERSION); exit(0); }
         else if (a == "-list_gpus") { exit(listGpus()); }
         else if (a == "-i") { o.input = need(i); seenInput = true; }
         else if (a == "-f") { if (seenInput) fAfter = need(i); else o.inFormat = need(i); }
@@ -1913,15 +1912,21 @@ int main(int argc, char** argv)
     // compression). So: frames 0-111 GPU only, 112-175 with the CPU helping (kept short: on a laptop it is slower); the
     // write rate over frames 40-87 and 136-175 (each window fully inside its phase, with every frame in progress from the same phase)
     // decides, and the faster stays for the rest. Clips under 200 frames stay GPU only.
+    // 1.7.0 release (kit 41, i7-13700K + RTX 3080, and the RTX 3060 laptop): the CPU never won - Hap R 535 ms a
+    // frame on the CPU against ~19 ms of GPU work - while the trial itself cost speed (Hap Q 62 fps instead of
+    // 80) and made Hap R files differ run to run (frames the CPU took). So GPU only is the default (frames go
+    // to the CPU only when no GPU can take them); the trial runs only with PPHAP_GPU_SPLIT=trial (tests, e.g.
+    // a many-core workstation).
     const int kTrialB = 112, kTrialEnd = 176, kWinA0 = 39, kWinA1 = 87, kWinB0 = 135, kWinB1 = 175;
     const char* splitEnv = getenv("PPHAP_GPU_SPLIT");
     const bool gpuOnlyEnv = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
-    const bool splitTrial = gpubc7::mode() != gpubc7::Mode::Off && !gpuOnlyEnv && !(splitEnv && *splitEnv) &&
+    const bool splitTrial = gpubc7::mode() != gpubc7::Mode::Off && !gpuOnlyEnv && splitEnv && std::string(splitEnv) == "trial" &&
                             (src->totalFrames < 0 || src->totalFrames >= 200) && (o.maxFrames < 0 || o.maxFrames >= 200);
     std::vector<double> writeTimes;           // seconds since start, frames 0 .. kTrialEnd - 1 (writer thread)
     std::atomic<bool> splitDecided{ false };
     double trialFpsA = 0, trialFpsB = 0;
-    if (gpubc7::mode() != gpubc7::Mode::Off && !(splitEnv && *splitEnv)) gpubc7::setCpuHelp(false);   // GPU first
+    const bool splitFixed = splitEnv && (std::string(splitEnv) == "always" || std::string(splitEnv) == "never");
+    if (gpubc7::mode() != gpubc7::Mode::Off && !splitFixed) gpubc7::setCpuHelp(false);   // GPU only (the trial may change it)
     const auto tStart = std::chrono::steady_clock::now();
 
     // 1.7.0: frames are written on their own thread, in order, so writing a frame (up to 40% of the time on a
