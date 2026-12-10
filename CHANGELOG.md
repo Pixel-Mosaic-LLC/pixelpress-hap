@@ -1,6 +1,115 @@
 # PixelPress HAP changelog
 
-## 1.6.0 — not released yet — in-process decoding
+## 1.7.0 — 2026-12-10 — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
+- **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
+  never made GPU encoding faster (Hap R: 535 ms a frame on the CPU, ~19 ms of GPU work), while the trial
+  cost speed and made Hap R files differ from run to run. With the GPU on,
+  frames now wait for it; the CPU takes only frames no GPU can take. `PPHAP_GPU_SPLIT=trial` still runs
+  the measured trial (for testing on many-core workstations); `always` / `never` as before.
+  Kits 41 / 42 on the RTX 3080, 4K, against 1.6.0: Hap 57 -> 97 fps, Hap Alpha 55 -> 90, Hap Q 47 -> 64,
+  Hap R 40 -> 51; Hap / Hap Alpha / Hap Q files identical to the CPU encoder's, Hap R the same every run
+  (48.42 dB).
+- **GPU frame-size check counts the padding.** A frame goes to a GPU only if it fits in one of that GPU's
+  storage buffers (some allow 128 MB, about an 8K frame); the check used the frame's own size, but the
+  buffer holds it padded to whole 4x4 blocks, so a frame just under the limit could overrun it. Checked:
+  8K Hap / Hap Q on the GPU = the CPU; 1x1 to 7x9 frames in every flavour; no Vulkan driver at all falls
+  back to the CPU with the same files.
+- **An error now ends pphap at once.** `die()` (bad input, output that can't be created, ...) used
+  `exit()`, which on Windows unloads DLLs while the decoder's thread may still be in ppdecode: an error
+  could hang an unattended encode instead of returning exit code 1. It now flushes its output and ends
+  the process directly (`_Exit`). The frame loop also catches any exception (not only std ones), so the
+  writer thread is always joined.
+- **Hap R on the GPU, Fast: one endpoint-nudge round instead of two.** Kit 39 (RTX 3060 Laptop, 4K, 10
+  settings): 21.3 fps instead of 19.0 (+12%) for 48.42 dB instead of 48.55 (the CPU encoder: 48.46 dB),
+  worst channel error unchanged at 44 (CPU 59). Best keeps two rounds and no early exit (14.2 fps,
+  48.96 dB). Turning off the 3-subset search was faster still (up to 33.7 fps) but more than doubled the
+  worst error (108-113), so it stays on.
+- **Hap R on the GPU gives the same file every run.** On an RTX 3060 Laptop, 1.7.0 test builds gave
+  two slightly different versions of some frames from run to run (7-174 of 518,400 4K blocks, no
+  measurable picture difference): the driver may compile the shader into copies that round a few sums
+  differently, and blocks on a tie between two encodings then went either way. Every float operation in
+  the BC7 shader is now marked NoContraction (`scripts/spirv-no-contraction.py`, the same as GLSL
+  `precise`, which the Hap and Hap Q shaders already used), and length / normalize are written out.
+  Confirmed on that card (kits 37, 38: 3 runs each identical as default, minimal and Best), for about
+  2-3% of Hap R GPU speed.
+- **Hap R subgroup shader, off by default (`PPHAP_GPU_SUBGROUPS=1` to try it).** Where the GPU runs 16
+  or more lanes in step, each block's 16 lanes wait only for each other and hand partition picks and the
+  refinement's best try over directly (clustered min / shuffle) instead of lane 0 scanning shared
+  memory. Same choices, same tie-breaks: byte for byte the shared-memory shader's files (lavapipe at 16
+  and 32 lanes; RTX 3060 Laptop). It was ~5% slower on the RTX 3060 Laptop (more registers per lane),
+  so it stays a test option. Vulkan 1.1 is asked for where available; the GPU line says "Hap R in
+  N-lane subgroups" when it is used.
+- **Frames go from ffmpeg's colour conversion to the encoder without being copied.** ppdecode 2 asks
+  ffmpeg for its frames wrapped (`-c:v wrapped_avframe`) instead of copied into packets, and hands pphap
+  a reference to each picture, which goes back to ffmpeg once the encoder has copied it. Two 33 MB copies
+  less per 4K frame. The output stays `-f rawvideo`, so ffmpeg's frame timing is unchanged (constant rate,
+  duplicating or dropping frames as before). Files are identical to 1.5.0 / 1.6.0's.
+- **`-hwdec on`** (or `PPHAP_HWDEC=on`): H.264 / HEVC / VP9 / AV1 sources are decoded by the graphics
+  card's video decoder (D3D11VA on Windows, VideoToolbox on Mac), freeing the CPU for encoding. On Windows
+  it uses the GPU `-gpu` would (the named one, else the strongest), found among the display adapters by
+  name - never just the first adapter. Other sources, or a card that can't, decode on the CPU as before.
+  Off by default until it is shown to give identical files on real cards.
+- **`PPHAP_TIMING=1`**: a report of where an encode waits (for decoded frames, for encoded frames,
+  writing) and, with the GPU, the time per GPU frame and how often every GPU slot was busy - to find
+  what holds 4K Hap Q with the GPU near 47 fps.
+- **The file is written on its own thread.** Writing took 22-41% of the time on a laptop (on the thread
+  that hands frames to the encoders, so nothing new started while a frame was written); now new frames
+  keep being handed out while earlier ones are written, still in order.
+- **Smarter CPU / GPU split.** With `-gpu on`, a frame that found every GPU slot busy always went to the
+  CPU; on a laptop's Hap Q (CPU about 5x slower than the GPU) those slow CPU frames held up every frame
+  behind them, so "CPU + GPU" ran at 22 fps against 30 with the GPU alone. pphap now measures how long a
+  frame takes on each and, when a CPU frame would hold things up, waits for a GPU slot instead. Where the
+  CPU keeps up (e.g. Hap R on a desktop CPU), both still work at once. `PPHAP_GPU_SPLIT=always` gives the
+  old behaviour (tests). Which engine encodes a frame doesn't change Hap Q's bytes; the timing report
+  shows the measured frame times and how many frames waited.
+- **Hap and Hap Alpha on the GPU** (`-gpu on|auto`), side by side with the CPU like Hap Q, with the same bytes
+  as the CPU: a new compute shader (`codec/shaders/bc1_encode.comp`) ports rgbcx's BC1 encoder for the three
+  quality settings (levels 5 / 10 / 18) and its BC4 alpha encoder, with the CPU's float order, no fused
+  multiply-adds, exact division and rgbcx's own tables and constants (exported at start-up). Checked block by
+  block against the CPU on ~1.7 million blocks (synthetic and real, 4K, odd sizes) and through pphap on every
+  quality. Needs a GPU with 64-bit float support (as Hap Q); `PPHAP_GPU_NO_HAP=1` keeps them on the CPU.
+- **No RGBA copy before the GPU.** With the GPU on, pphap keeps each decoded frame until its encode is done
+  and the GPU reads it directly (turning ARGB into RGBA and padding odd sizes while copying it in); the copy
+  the CPU encoders need is made only for frames that end up on the CPU (`PPHAP_KEEP_FRAMES=0`: copy first).
+- **GPU timing measured on the GPU** (`PPHAP_TIMING=1`): copy in, encoding and copy out per frame from Vulkan
+  timestamps. Speed settings that can't change the output, for tests: `PPHAP_GPU_BATCH` (blocks per
+  dispatch, 4096-131072, default 16384) and `PPHAP_GPU_GROUP` (threads per workgroup for Hap / Hap Alpha /
+  Hap Q, 32 / 64 / 128, default 64). The Hap Q shader skips one exact division (1/scale) per candidate.
+- **CPU help is measured, not estimated** (replaces the frame-time rule above, after kit 26: on a laptop the
+  rule let the CPU take Hap Alpha frames that slowed everything else down). pphap encodes frames 0-111 on the
+  GPU only and 112-223 with the CPU helping, compares the write rate over a window inside each, and keeps the
+  faster for the rest (the CPU must add 5%). Clips under 260 frames stay GPU only. `PPHAP_GPU_SPLIT=always |
+  never` fixes it.
+- The copy of each frame into the GPU's upload buffer runs on all cores.
+- Hap R: `PPHAP_GPU_BC7_BLOCKS=2|4|8` blocks per workgroup (same output; more threads in flight on GPUs that
+  cap the workgroups per multiprocessor), for testing before it becomes the default.
+- **After kit 27:** Hap R uses 8 blocks per workgroup by default (shader 13% faster on an RTX 3060; with 2 =
+  one 32-thread workgroup per NVIDIA warp, two GPU-only runs gave different files - 4 and 8 agreed), falling
+  back to 4 / 2 where shared memory is short. `-hwdec` defaults to `auto`: on when the GPU encodes Hap, Hap
+  Alpha or Hap Q (10-15% faster, identical files), off for Hap R (slower: its GPU is the limit). The CPU help
+  test's CPU stretch is shorter (64 frames); clips under 200 frames stay GPU only.
+- **Hap R, frames without alpha:** the partition search works in 3 channels instead of 4 (a second pipeline,
+  picked per frame from an alpha check done while copying the frame in; same files on the test GPU).
+  `PPHAP_GPU_BC7_OPAQUE=0` turns it off.
+- **GPU encoding in the Adobe plugins.** After Effects (output module options) and Premiere (Advanced video):
+  "Use GPU" Off / On (default Off). With it on, Hap R (at Fast quality), Hap Q, Hap and Hap Alpha are
+  encoded on the GPU with the most video memory; frames wait for the GPU rather than going to the CPU
+  (`ppConfigurePluginGpu`), and a machine without a usable GPU encodes on the CPU as before. Settings and
+  presets from earlier versions get the defaults.
+- **Hap R on the GPU is always Fast**: the "easy block" early exit below at limit 16 and one nudge round
+  (kit 39 on an RTX 3060 laptop, 4K: 21.3 fps, 48.42 dB - the CPU encoder's 48.46). A Fast / Best menu was
+  tried in the app and plugins and dropped: Best was 1.5x slower for +0.5 dB nobody sees. `-gpu_quality
+  best` (tests only) still gives the full search for comparisons. `PPHAP_GPU_SLOTS=1|2|3` (test): frames
+  on the GPU at once.
+- **Hap R "easy block" early exit** (`PPHAP_GPU_BC7_EASY=<limit>` overrides -gpu_quality): blocks a
+  straight colour line fits within the limit (squared error summed over the block) skip the partition
+  search. 59% of a 4K test frame's blocks are within 16; measured on software Vulkan: limit 4 -0.02 dB,
+  16 -0.08 dB, 32 -0.15 dB, shader time 19-34% lower.
+- ppdecode exports `pp_decode_run2` / `pp_decode_release` instead of `pp_decode_run` (pphap 1.6.0 with
+  the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
+  D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).
+
+## 1.6.0 — 2026-12-06 (first published with 1.7.0) — in-process decoding
 - **pphap decodes in its own process** with the new **ppdecode** library (`ppdecode.dll` /
   `libppdecode.dylib`, next to pphap; `scripts/build-ppdecode.sh`, `tools/ppdecode/`). ppdecode is
   FFmpeg 7.1.1's own command-line program built as a library: pphap gives it the same arguments it

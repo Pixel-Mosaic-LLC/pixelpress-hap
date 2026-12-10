@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.12.0 FATAL_ERROR)
 set(CPACK_PACKAGE_NAME "PixelPressHAP")
 set(CPACK_PACKAGE_VENDOR "Pixel Mosaic")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "PixelPress HAP - Hap / Hap Alpha / Hap Q / Hap R export plugin for Adobe After Effects, Premiere Pro and Media Encoder")
-set(CPACK_PACKAGE_VERSION "1.6.0")
+set(CPACK_PACKAGE_VERSION "1.7.0")
 set(CPACK_PACKAGE_VERSION_MAJOR "1")
 set(CPACK_PACKAGE_VERSION_MINOR "5")
 set(CPACK_PACKAGE_VERSION_PATCH "0")
@@ -63,6 +63,13 @@ if (WIN32)
     set(PP_PPDECODE_WIN_DIR "${CMAKE_CURRENT_LIST_DIR}/../dist/ppdecode-win" CACHE PATH
         "folder with ppdecode.dll (in-process decoding for pphap)")
     if (EXISTS "${PP_PPDECODE_WIN_DIR}/ppdecode.dll")
+        # 1.7.0: pphap needs ppdecode's API 2 (pp_decode_run2); an older ppdecode.dll would quietly send it
+        # back to the ffmpeg.exe pipe, so a build with one stops here (rebuild: scripts/build-ppdecode.sh win)
+        file(STRINGS "${PP_PPDECODE_WIN_DIR}/ppdecode.dll" _ppdecApi2 REGEX "pp_decode_run2" LIMIT_COUNT 1)
+        if (NOT _ppdecApi2)
+            message(FATAL_ERROR "${PP_PPDECODE_WIN_DIR}/ppdecode.dll is older than pphap 1.7.0 needs (no "
+                                "pp_decode_run2): rebuild it with scripts/build-ppdecode.sh win")
+        endif ()
         install(FILES "${PP_PPDECODE_WIN_DIR}/ppdecode.dll" DESTINATION . COMPONENT tools)
         install(FILES "${PP_PPDECODE_WIN_DIR}/build-info.txt"
                 DESTINATION . RENAME "ppdecode-build-info.txt" COMPONENT tools)

@@ -48,6 +48,12 @@ private:
 
     std::vector<uint8_t> rgbaTopLeftOrigin_;       // for squish
 
+    // 1.7.0: pphap's frame, kept until doEncode (keepExternalFrames()): the GPU reads it directly and the
+    // RGBA copy above is made only when a texture of this frame is encoded on the CPU
+    const uint8_t* ext_ = nullptr;
+    size_t extStride_ = 0;
+    void copyArgbTopLeft(const uint8_t* data, size_t stride);
+
     // 1.3.0: anti-banding noise (percent of full range, 0 = off). Frames deeper than 8 bits are kept
     // at 16 bits until the noise is added, so the noise also dithers the step down to 8 bits.
     void addNoise();

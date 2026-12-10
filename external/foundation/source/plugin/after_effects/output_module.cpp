@@ -54,7 +54,8 @@ struct OutputOptions
         : subType{ CodecRegistry::codec()->details().defaultSubType },
           quality(CodecRegistry::codec()->details().quality.defaultQuality),
           chunkCount(8),
-          noise(kUiNoiseDefault)
+          noise(kUiNoiseDefault),
+          gpu(kUiGpuDefault)
     {}
     ~OutputOptions() {}
 
@@ -62,6 +63,7 @@ struct OutputOptions
     int          quality;
     int          chunkCount;
     float        noise;          // PixelPress 1.3.1: anti-banding noise, percent 0-5 (0 = off, the default since 1.3.2)
+    int          gpu;            // PixelPress 1.7.0: 0 off, 1 on
 
     // we're forced to store the entire output module context here, including temporary state
     // appears to be no other per-module supplied spot, and we don't want to use static globals
@@ -83,6 +85,7 @@ void to_json(json& j, const OutputOptions& o) {
         j["chunkCount"] = o.chunkCount;
     }
     j["noise"] = o.noise;
+    j["gpu"] = o.gpu;
 }
 
 void from_json(const json& j, OutputOptions& o) {
@@ -101,6 +104,9 @@ void from_json(const json& j, OutputOptions& o) {
     o.noise = kUiNoiseDefault;   // settings saved before 1.3.1 have no noise: the default
     if (j.contains("noise") && j.at("noise").is_number())
         o.noise = std::round(std::clamp(j.at("noise").get<float>(), 0.f, kUiNoiseMax));
+    o.gpu = kUiGpuDefault;            // settings saved before 1.7.0: the default
+    if (j.contains("gpu") && j.at("gpu").is_number_integer())
+        o.gpu = std::clamp(j.at("gpu").get<int>(), 0, 1);
 }
 
 
@@ -312,7 +318,8 @@ AEIO_UserOptionsDialog(
         if (NULL==hwndOwner)
             suites.UtilitySuite6()->AEGP_GetMainHWND((void *)&hwndOwner);
 
-        if (ui_OutDialog(optionsUP->subType, optionsUP->quality, optionsUP->chunkCount, optionsUP->noise, (void *)&hwndOwner))
+        if (ui_OutDialog(optionsUP->subType, optionsUP->quality, optionsUP->chunkCount, optionsUP->noise,
+                         optionsUP->gpu, (void *)&hwndOwner))
             *user_interacted0 = TRUE;
         else
             *user_interacted0 = FALSE;
@@ -371,6 +378,8 @@ AEIO_GetOutputInfo(
         char nb[48]; snprintf(nb, sizeof nb, "\rAnti-banding noise: %g%%", (double)optionsUP->noise);
         description += nb;
     }
+    if (optionsUP->gpu)
+        description += "\rGPU: on";
 
     suites.ANSICallbacksSuite1()->strcpy(verbiageP->sub_type,
                                           description.c_str());
@@ -613,6 +622,7 @@ AEIO_StartAdding(
             Codec4CC codec4CC = codec.details().hasSubTypes() ? optionsUP->subType : codec.details().videoFormat;
 
             HapChunkCounts chunkCounts{ static_cast<unsigned int>(optionsUP->chunkCount), static_cast<unsigned int>(optionsUP->chunkCount)};
+            ppConfigurePluginGpu(optionsUP->gpu != 0);   // 1.7.0
 
             optionsUP->exporter = createExporter(
                 size,

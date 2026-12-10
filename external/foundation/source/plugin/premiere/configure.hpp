@@ -13,6 +13,8 @@
 #define STR_CHUNKING                    L"Chunk count"
 #define STR_NOISE                       L"Anti-banding noise"
 #define STR_NOISE_TOOLTIP               L"Fine grain against banding on gradients, the same as After Effects' Noise effect (colour noise) at this amount. Off (0%) by default; 1% is usually enough where gradients band."
+#define STR_GPU                         L"Use GPU"
+#define STR_GPU_TOOLTIP                 L"Encode on the graphics card (Hap R, Hap Q, Hap and Hap Alpha); the same files as the CPU except Hap R, which comes out at the CPU encoder's quality. Off by default."
 #define STR_QUALITY						L"Quality"
 #define STR_FRAME_RATE					L"Frame Rate (fps)"
 #define STR_FRAME_RATE_10				L"10"

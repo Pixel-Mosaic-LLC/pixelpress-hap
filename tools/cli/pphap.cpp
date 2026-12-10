@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,7 @@
 #include <io.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <dxgi.h>
 #define popen _popen
 #undef pclose   // MinGW's stdio.h defines it
 #define pclose ppPclose   // closes pipes from openPipe() and openFramePipe() alike
@@ -110,7 +112,12 @@ FILE* fopenUtf8(const std::string& path, const char* mode)
 [[noreturn]] void die(const std::string& msg)
 {
     fprintf(stderr, "pphap: %s\n", msg.c_str());
-    exit(1);
+    // 1.7.0: out at once, without exit()'s clean-up: die() can come while the decoder's thread is still in
+    // ppdecode, and on Windows exit() then unloads DLLs under the loader lock - a hang instead of an error
+    // for an unattended encode. Nothing needs it: output goes out here, files and pipes close with the process
+    // (the ffmpeg process, if any, then stops on its broken pipe).
+    fflush(nullptr);
+    _Exit(1);
 }
 
 bool fileExists(const std::string& p)
@@ -375,6 +382,8 @@ struct Options {
     std::string engine = "accurate";      // accurate | legacy (1.0 texture encoders)
     std::string gpu;                      // 1.2.0: auto | on | off (Hap R, Fast); "" = PPHAP_GPU or auto
     std::string gpuDevice;                // 1.4.0: names / #N / all; "" = PPHAP_GPU_DEVICE or the strongest GPU
+    std::string gpuQuality = "fast";      // 1.7.0: Hap R on the GPU: fast | best
+    std::string hwdec;                    // 1.7.0: on / off; "" = PPHAP_HWDEC, else off
     std::string compressor = "snappy";  // 1.2.2: snappy (standard Hap) | gdeflate (PixelPress players only)
     int gdLevel = 6;
     double noise = 0;                     // 1.3.0: anti-banding noise, percent of full range (0 = off)
@@ -423,14 +432,21 @@ void usage()
 "  -alpha 0|1           write 32-bit (alpha) header depth; default: on for alpha variants, off for Hap R\n"
 "  -threads N           encoder threads (default: all cores)\n"
 "  -engine E            accurate (default) | legacy: the pphap 1.0 texture encoders\n"
-"  -gpu off|auto|on     Vulkan GPU encoder for Hap R (-quality fast) and Hap Q / Hap Q Alpha (any\n"
-"                       quality; same bytes as the CPU), working side by side with the CPU (frames\n"
-"                       go to the GPU when it has room). off (default): CPU only; on: the GPU always\n"
-"                       joins in; auto: for Hap R, the GPU joins in if a test before the first frame\n"
-"                       shows it adds speed (Hap Q: as on). Also: PPHAP_GPU=off|auto|on\n"
+"  -gpu off|auto|on     Vulkan GPU encoder for Hap R (-quality fast), and for Hap, Hap Alpha, Hap Q and\n"
+"                       Hap Q Alpha (any quality; same bytes as the CPU). off (default): CPU only; on: frames\n"
+"                       wait for the GPU, the CPU takes only frames no GPU can take; auto: as on, except Hap R\n"
+"                       stays on the CPU if a test before the first frame finds the GPU over 3x slower.\n"
+"                       Also: PPHAP_GPU=off|auto|on\n"
 "  -gpu_device LIST     which GPU(s) -gpu uses: comma-separated parts of GPU names (every GPU that\n"
-"                       matches), #N (index from -list_gpus) or all. Default: the one GPU with the\n"
-"                       most video memory. Also: PPHAP_GPU_DEVICE=LIST\n"
+"                       matches), #N (index from -list_gpus) or all. Default: the strongest GPU (a\n"
+"                       graphics card before integrated graphics, then the most video memory).\n"
+"                       Also: PPHAP_GPU_DEVICE=LIST\n"
+"  -gpu_quality fast|best  1.7.0, for tests: Hap R on the GPU is fast (the default: the CPU encoder's\n"
+"                       quality); best = the full search, ~1.5x slower for ~0.5 dB, for comparisons\n"
+"  -hwdec on|off|auto   1.7.0: decode H.264 / HEVC / VP9 / AV1 sources with the graphics card's video decoder\n"
+"                       (the GPU -gpu would use; exact, so the files don't change). Needs ppdecode; other\n"
+"                       sources, or a card that can't, are decoded on the CPU. Default: PPHAP_HWDEC, else auto\n"
+"                       (on when -gpu encodes Hap, Hap Alpha or Hap Q; off for Hap R and without -gpu)\n"
 "  -list_gpus           list the Vulkan GPUs, one per line: index<TAB>name<TAB>video memory MB<TAB>\n"
 "                       kind<TAB>usable (yes/no)<TAB>default (yes/no)<TAB>note; then exit\n"
 "  -compressor snappy|gdeflate  second-stage compression. snappy (default): standard Hap, plays\n"
@@ -606,6 +622,14 @@ Options parse(int argc, char** argv)
         else if (a == "-engine") o.engine = need(i);
         else if (a == "-gpu") o.gpu = need(i);
         else if (a == "-gpu_device" || a == "-gpu_devices") o.gpuDevice = need(i);
+        else if (a == "-gpu_quality") {
+            o.gpuQuality = need(i);
+            if (o.gpuQuality != "fast" && o.gpuQuality != "best") die("-gpu_quality takes fast or best");
+        }
+        else if (a == "-hwdec") {
+            o.hwdec = need(i);
+            if (o.hwdec != "on" && o.hwdec != "off" && o.hwdec != "auto") die("-hwdec takes on, off or auto");
+        }
         else if (a == "-compressor") o.compressor = need(i);
         else if (a == "-gdeflate_level") o.gdLevel = atoi(need(i).c_str());
         else if (a == "-noise") {
@@ -702,9 +726,27 @@ static void trimRange(double fps, double inPt, double dur, long long n, long lon
 // ---------------------------------------------------------------------------------------------
 // input sources: both deliver frames as 8-bit ARGB, top-left origin (the After Effects layout)
 
+// 1.7.0: a frame as the encoder takes it: ARGB rows `stride` bytes apart. Either pphap's own copy (`own`),
+// or a frame that still belongs to the in-process decoder (`hold` gives it back when the last user is done)
+// - no copy between ffmpeg's colour conversion and the encoder.
+struct Frame {
+    std::vector<uint8_t> own;
+    const uint8_t* data = nullptr;
+    size_t stride = 0;
+    std::shared_ptr<void> hold;
+};
+
 struct Source {
     virtual ~Source() {}
     virtual bool read(std::vector<uint8_t>& argb) = 0;   // false at end of stream
+    virtual bool readFrame(Frame& f)                     // 1.7.0; sources that can hand frames over without a copy override it
+    {
+        f.hold.reset();
+        if (!read(f.own)) return false;
+        f.data = f.own.data();
+        f.stride = size_t(width) * 4;
+        return true;
+    }
     int width = 0, height = 0;
     Rational rate{ 0, 1 };
     long long totalFrames = -1;
@@ -834,7 +876,7 @@ static std::string colorFilter(const Options& o, std::map<std::string, std::stri
 // and writes the results, so the decoder (ffmpeg, or the Hap R decoder) never waits for us.
 struct PrefetchSource : Source {
     std::unique_ptr<Source> inner;
-    std::deque<std::vector<uint8_t>> queue;
+    std::deque<Frame> queue;
     size_t depth;
     bool done = false, stopping = false;
     std::mutex m;
@@ -846,9 +888,9 @@ struct PrefetchSource : Source {
         totalFrames = inner->totalFrames; startTime = inner->startTime;
         reader = std::thread([this] {
             for (;;) {
-                std::vector<uint8_t> f;
+                Frame f;
                 bool ok = false;
-                try { ok = inner->read(f); } catch (...) { ok = false; }
+                try { ok = inner->readFrame(f); } catch (...) { ok = false; }
                 std::unique_lock<std::mutex> lock(m);
                 if (!ok) { done = true; changed.notify_all(); return; }
                 changed.wait(lock, [&] { return stopping || queue.size() < depth; });
@@ -864,8 +906,9 @@ struct PrefetchSource : Source {
         changed.notify_all();
         // a reader inside inner->read finishes that one frame (or sees the end), then stops
         if (reader.joinable()) reader.join();
+        queue.clear();   // frames still held go back to their decoder before it goes away
     }
-    bool read(std::vector<uint8_t>& out) override
+    bool readFrame(Frame& out) override
     {
         std::unique_lock<std::mutex> lock(m);
         changed.wait(lock, [&] { return !queue.empty() || done; });
@@ -873,6 +916,15 @@ struct PrefetchSource : Source {
         out = std::move(queue.front());
         queue.pop_front();
         changed.notify_all();
+        return true;
+    }
+    bool read(std::vector<uint8_t>& out) override   // a plain copy (not used by the encode loop)
+    {
+        Frame f;
+        if (!readFrame(f)) return false;
+        if (f.data == f.own.data() && f.stride == size_t(width) * 4) { out = std::move(f.own); return true; }
+        out.resize(size_t(width) * height * 4);
+        for (int y = 0; y < height; ++y) memcpy(out.data() + size_t(y) * width * 4, f.data + size_t(y) * f.stride, size_t(width) * 4);
         return true;
     }
 };
@@ -884,11 +936,15 @@ struct PrefetchSource : Source {
 // (ppdecode.dll / libppdecode.so / libppdecode.dylib); without it, or with PPHAP_DECODER=process,
 // pphap starts ffmpeg as before.
 struct PpDecodeLib {
-    typedef int (*FrameCb)(void* opaque, const uint8_t* data, size_t size);
+    // 1.7.0 (ppdecode 2): each frame comes as ffmpeg's own ARGB picture (rows `stride` apart) plus a token
+    // that pphap hands back to release() once the encoder has copied it. Return 0 = kept, 1 = not kept
+    // (ppdecode releases it), < 0 = stop.
+    typedef int (*FrameCb)(void* opaque, const uint8_t* data, size_t stride, int width, int height, void* token);
     int (*run)(int argc, char** argv, FrameCb cb, void* opaque) = nullptr;
     void (*stop)() = nullptr;
+    void (*release)(void* token) = nullptr;
     const char* (*version)() = nullptr;
-    bool ok() const { return run && stop && version; }
+    bool ok() const { return run && stop && release && version; }
 };
 
 static const PpDecodeLib& ppDecodeLib()
@@ -902,9 +958,22 @@ static const PpDecodeLib& ppDecodeLib()
     const char* envPath = getenv("PPHAP_PPDECODE");
 #if defined(_WIN32)
     const std::string path = envPath && *envPath ? std::string(envPath) : exeDir() + "\\ppdecode.dll";
+    // 1.7.0: no error box if Windows refuses the library (e.g. Smart App Control or a code-integrity policy
+    // blocking an unsigned DLL: "Bad Image", 0xc0e90002) - it waited for a click, so an unattended encode hung.
+    // pphap just uses the ffmpeg program instead.
+    DWORD oldMode = 0;
+    const BOOL quiet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &oldMode);
     HMODULE h = LoadLibraryExW(widen(path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!h) return lib;
-    lib.run = reinterpret_cast<decltype(lib.run)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_run")));
+    const DWORD loadError = h ? 0 : GetLastError();
+    if (quiet) SetThreadErrorMode(oldMode, nullptr);
+    if (!h) {
+        if (fileExists(path))   // there, but Windows wouldn't load it
+            fprintf(stderr, "pphap: Windows did not load %s (error %lu, e.g. Smart App Control blocks unsigned files); "
+                            "decoding with the ffmpeg program instead\n", path.c_str(), (unsigned long)loadError);
+        return lib;
+    }
+    lib.run = reinterpret_cast<decltype(lib.run)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_run2")));
+    lib.release = reinterpret_cast<decltype(lib.release)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_release")));
     lib.stop = reinterpret_cast<decltype(lib.stop)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_stop")));
     lib.version = reinterpret_cast<decltype(lib.version)>(reinterpret_cast<void*>(GetProcAddress(h, "pp_decode_version")));
 #else
@@ -920,7 +989,8 @@ static const PpDecodeLib& ppDecodeLib()
         for (const std::string& path : { exeDir() + "/" + file, exeDir() + "/../lib/" + file })
             if (fileExists(path) && (h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)) != nullptr) break;
     if (!h) return lib;
-    lib.run = reinterpret_cast<decltype(lib.run)>(dlsym(h, "pp_decode_run"));
+    lib.run = reinterpret_cast<decltype(lib.run)>(dlsym(h, "pp_decode_run2"));
+    lib.release = reinterpret_cast<decltype(lib.release)>(dlsym(h, "pp_decode_release"));
     lib.stop = reinterpret_cast<decltype(lib.stop)>(dlsym(h, "pp_decode_stop"));
     lib.version = reinterpret_cast<decltype(lib.version)>(dlsym(h, "pp_decode_version"));
 #endif
@@ -931,9 +1001,9 @@ static const PpDecodeLib& ppDecodeLib()
 // runs ppdecode on its own thread; frames wait in a short queue until read() takes them
 struct InProcessDecoder {
     const PpDecodeLib& lib;
-    size_t frameBytes;
+    int width, height;
     std::vector<std::string> args;
-    std::deque<std::vector<uint8_t>> queue;
+    std::deque<Frame> queue;
     std::mutex m;
     std::condition_variable changed;
     bool done = false, stopping = false;
@@ -942,8 +1012,8 @@ struct InProcessDecoder {
     bool badSize = false;
     std::thread worker;
 
-    InProcessDecoder(const PpDecodeLib& l, std::vector<std::string> a, size_t bytes)
-        : lib(l), frameBytes(bytes), args(std::move(a))
+    InProcessDecoder(const PpDecodeLib& l, std::vector<std::string> a, int w, int h)
+        : lib(l), width(w), height(h), args(std::move(a))
     {
         worker = std::thread([this] {
             std::vector<char*> argv;
@@ -963,28 +1033,33 @@ struct InProcessDecoder {
         changed.notify_all();
         if (running) lib.stop();   // as Ctrl-C would; frames still on their way are dropped (onFrame)
         if (worker.joinable()) worker.join();
+        queue.clear();
     }
-    static int onFrame(void* opaque, const uint8_t* data, size_t size)
+    static int onFrame(void* opaque, const uint8_t* data, size_t stride, int w, int h, void* token)
     {
         auto* self = static_cast<InProcessDecoder*>(opaque);
-        if (size != self->frameBytes) {   // never expected: a raw ARGB packet is one whole frame
+        if (w != self->width || h != self->height || stride < size_t(w) * 4) {   // never expected
             std::lock_guard<std::mutex> lock(self->m);
             self->badSize = true;
             return -1;
         }
-        std::vector<uint8_t> f(data, data + size);
         std::unique_lock<std::mutex> lock(self->m);
         self->changed.wait(lock, [&] { return self->stopping || self->queue.size() < 3; });
         // stopping: frames still on their way are dropped quietly while ffmpeg winds down (pp_decode_stop,
         // as Ctrl-C would); refusing them would make ffmpeg print errors
-        if (self->stopping) return 0;
+        if (self->stopping) return 1;
+        Frame f;
+        f.data = data;
+        f.stride = stride;
+        void (*release)(void*) = self->lib.release;
+        f.hold = std::shared_ptr<void>(token, [release](void* t) { release(t); });
         self->queue.push_back(std::move(f));
         ++self->delivered;
         self->changed.notify_all();
         return 0;
     }
     // false at the end of the frames
-    bool read(std::vector<uint8_t>& out)
+    bool readFrame(Frame& out)
     {
         std::unique_lock<std::mutex> lock(m);
         changed.wait(lock, [&] { return !queue.empty() || done; });
@@ -995,6 +1070,63 @@ struct InProcessDecoder {
         return true;
     }
 };
+
+// 1.7.0: ffmpeg arguments for decoding on the graphics card (-hwdec on), or none. It uses the GPU that
+// -gpu would (the named one, else the strongest), found among the Windows display adapters by name -
+// never just the first adapter, which can be a small card that drives the outputs.
+static std::vector<std::string> hwDecodeArgs(const Options& o)
+{
+    std::string mode = o.hwdec;
+    if (mode.empty()) { const char* e = getenv("PPHAP_HWDEC"); mode = e && *e ? e : "auto"; }
+    if (mode == "auto") {
+        // 1.7.0 (after kit 27): on when the GPU encodes Hap, Hap Alpha or Hap Q - their GPU encoders leave the
+        // CPU's decoding as the limit, and decoding on the card was 10-15% faster with identical files. Not for
+        // Hap R (its encoder keeps the GPU busy; decoding there too was slower) or without the GPU.
+        std::string g = o.gpu;
+        if (g.empty()) { const char* e = getenv("PPHAP_GPU"); g = e && *e ? e : "off"; }
+        const bool gpuOn = (g == "on" || g == "1" || g == "yes" || g == "auto" || g == "force") && o.engine != "legacy";
+        const bool fastGpuCodec = o.codec == "hap" || o.codec == "hap_alpha" || o.codec == "hap_q" || o.codec == "hap_q_alpha";
+        mode = gpuOn && fastGpuCodec ? "on" : "off";
+    }
+    if (mode != "on" && mode != "1") return {};
+#if defined(__APPLE__)
+    return { "-hwaccel", "videotoolbox" };
+#elif defined(_WIN32)
+    std::string spec = o.gpuDevice;
+    if (spec.empty()) { const char* e = getenv("PPHAP_GPU_DEVICE"); if (e) spec = e; }
+    const std::string first = spec.substr(0, spec.find(','));
+    auto lower = [](std::string x) { for (char& c : x) c = char(tolower((unsigned char)c)); return x; };
+    std::string name;
+    for (const auto& g : gpubc7::listGpus()) {
+        bool pick;
+        if (first.empty() || lower(first) == "all") pick = g.isDefault;
+        else if (first[0] == '#') pick = atoi(first.c_str() + 1) == g.index;
+        else pick = lower(g.name).find(lower(first)) != std::string::npos;
+        if (pick && g.kind != "software") { name = g.name; break; }
+    }
+    if (name.empty()) {
+        fprintf(stderr, "pphap: -hwdec: no GPU to decode on; decoding on the CPU\n");
+        return {};
+    }
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return {};
+    int found = -1;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; found < 0 && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        if (SUCCEEDED(adapter->GetDesc1(&d)) && lower(narrow(d.Description)) == lower(name)) found = int(i);
+        adapter->Release();
+    }
+    factory->Release();
+    if (found < 0) {
+        fprintf(stderr, "pphap: -hwdec: %s not found among the display adapters; decoding on the CPU\n", name.c_str());
+        return {};
+    }
+    return { "-hwaccel", "d3d11va", "-hwaccel_device", std::to_string(found) };
+#else
+    return { "-hwaccel", "auto" };
+#endif
+}
 
 struct FfmpegSource : Source {
     FILE* pipe = nullptr;
@@ -1108,15 +1240,26 @@ struct FfmpegSource : Source {
         }
         cmd += " -f rawvideo -pix_fmt argb -";
         if (!vfArg.empty()) args.insert(args.end(), { "-vf", vfArg });
+        // 1.7.0: ffmpeg's frames as they come out of the colour conversion (wrapped, not copied into packets);
+        // nothing is written anywhere: each one goes to pphap. The output stays `-f rawvideo`, as for the
+        // ffmpeg process: ffmpeg picks its frame timing from the output format (rawvideo = constant rate,
+        // duplicating or dropping frames; the null format would pass them through as they come)
 #ifdef _WIN32
-        args.insert(args.end(), { "-f", "rawvideo", "-pix_fmt", "argb", "-y", "NUL" });   // nothing is written: frames go to pphap
+        args.insert(args.end(), { "-c:v", "wrapped_avframe", "-pix_fmt", "argb", "-f", "rawvideo", "-y", "NUL" });
 #else
-        args.insert(args.end(), { "-f", "rawvideo", "-pix_fmt", "argb", "-y", "/dev/null" });
+        args.insert(args.end(), { "-c:v", "wrapped_avframe", "-pix_fmt", "argb", "-f", "rawvideo", "-y", "/dev/null" });
 #endif
         const PpDecodeLib& lib = ppDecodeLib();
         const char* mode = getenv("PPHAP_DECODER");
         if (lib.ok()) {
-            inProcess = std::make_unique<InProcessDecoder>(lib, std::move(args), size_t(width) * height * 4);
+            // 1.7.0: -hwdec on: H.264 / HEVC / VP9 / AV1 sources are decoded by the graphics card's video
+            // decoder (exact, as the standards require), the rest as before; ffmpeg falls back to the CPU by itself
+            const std::vector<std::string> hw = hwDecodeArgs(o);
+            if (!hw.empty()) {
+                args.insert(args.begin() + 4, hw.begin(), hw.end());
+                colorNote += "; video decoding on the GPU when the source allows";
+            }
+            inProcess = std::make_unique<InProcessDecoder>(lib, std::move(args), width, height);
             colorNote += "; decoded in-process";
         } else {
             if (mode && std::string(mode) == "library") die("PPHAP_DECODER=library, but ppdecode was not found next to pphap");
@@ -1124,22 +1267,37 @@ struct FfmpegSource : Source {
             if (!pipe) die("could not run ffmpeg (" + ffmpeg + ")");
         }
     }
+    // ppdecode could not start this one (nothing decoded and an error): the ffmpeg process instead
+    bool fallBack()
+    {
+        if (!inProcess || inProcess->delivered != 0 || (inProcess->exitCode == 0 && !inProcess->badSize)) return false;
+        const char* mode = getenv("PPHAP_DECODER");
+        if (mode && std::string(mode) == "library") return false;
+        fprintf(stderr, "pphap: in-process decoding did not start (code %d); using the ffmpeg program instead\n", inProcess->exitCode);
+        inProcess.reset();
+        usedFallback = true;
+        pipe = openFramePipe(cmd);
+        if (!pipe) die("could not run ffmpeg");
+        return true;
+    }
+    bool readFrame(Frame& f) override   // 1.7.0: in-process frames are handed over without a copy
+    {
+        if (inProcess) {
+            if (inProcess->readFrame(f)) return true;
+            if (!fallBack()) return false;
+        }
+        return Source::readFrame(f);
+    }
     bool read(std::vector<uint8_t>& argb) override
     {
         if (inProcess) {
-            if (inProcess->read(argb)) return true;
-            // ppdecode could not start this one (nothing decoded and an error): the ffmpeg process instead
-            if (inProcess->delivered == 0 && (inProcess->exitCode != 0 || inProcess->badSize)) {
-                const char* mode = getenv("PPHAP_DECODER");
-                if (mode && std::string(mode) == "library") return false;
-                fprintf(stderr, "pphap: in-process decoding did not start (code %d); using the ffmpeg program instead\n", inProcess->exitCode);
-                inProcess.reset();
-                usedFallback = true;
-                pipe = openFramePipe(cmd);
-                if (!pipe) die("could not run ffmpeg");
-            } else {
-                return false;
+            Frame f;
+            if (inProcess->readFrame(f)) {
+                argb.resize(size_t(width) * height * 4);
+                for (int y = 0; y < height; ++y) memcpy(argb.data() + size_t(y) * width * 4, f.data + size_t(y) * f.stride, size_t(width) * 4);
+                return true;
             }
+            if (!fallBack()) return false;
         }
         argb.resize(size_t(width) * height * 4);
         return readFully(pipe, argb.data(), argb.size());
@@ -1635,7 +1793,13 @@ int main(int argc, char** argv)
     }
     if (o.compressor == "gdeflate") { hapgd::setLevel(o.gdLevel); hapgd::setEnabled(true); }
     else if (o.compressor != "snappy") die("-compressor must be snappy or gdeflate");
+    gpubc7::setBc7EasyLimit(o.gpuQuality == "best" ? 0u : 16u);   // 1.7.0: fast = 16 (and one nudge round), kits 28 / 39
     enableQualityReport(o.psnr);
+    // 1.7.0: each frame stays alive until its encode is done, so the GPU can read it straight from the decoder
+    // (no RGBA copy first); only with the GPU on (PPHAP_KEEP_FRAMES=0: copy first, as 1.6.0)
+    const bool keepFrames = gpubc7::mode() != gpubc7::Mode::Off && o.noise <= 0 && !o.psnr &&
+                            !(getenv("PPHAP_KEEP_FRAMES") && *getenv("PPHAP_KEEP_FRAMES") == '0');
+    setKeepExternalFrames(keepFrames);
     auto codec = CodecRegistry::codec();
     std::string encoderName = variant->name;
     for (const auto& named : codec->details().subtypes) if (named.first == variant->cc) encoderName = named.second;
@@ -1688,7 +1852,8 @@ int main(int argc, char** argv)
                 textureEngineName(textureEngine()), isHapR ? ", bc7e " : "", isHapR ? bc7eSimdName() : "");
         // 1.2.0: say whether the GPU Hap R encoder can be used (it is tried for Hap R at -quality fast)
         // 1.5.0: and for Hap Q / Hap Q Alpha (colour texture), any quality
-        if (((std::string(variant->name) == "hap_r" && quality == 0) || std::string(variant->name).rfind("hap_q", 0) == 0) &&
+        if (((std::string(variant->name) == "hap_r" && quality == 0) || std::string(variant->name).rfind("hap_q", 0) == 0 ||
+             std::string(variant->name) == "hap" || std::string(variant->name) == "hap_alpha") &&
             gpubc7::mode() != gpubc7::Mode::Off && textureEngine() == TextureEngine::Accurate)
             fprintf(stderr, "pphap: GPU: %s%s\n", gpubc7::available() ? "" : "not used - ", gpubc7::description().c_str());
         if (o.noise > 0)
@@ -1734,10 +1899,49 @@ int main(int argc, char** argv)
     const auto period = std::chrono::duration<double>(o.statsPeriod);
 
     std::chrono::steady_clock::time_point firstWritten;   // for the CPU report: start-up vs steady speed
-    auto writeOne = [&]() {
-        std::vector<uint8_t> encoded = inFlight.front().get();   // rethrows encode errors
-        inFlight.pop_front();
+    // 1.7.0 (PPHAP_TIMING): where this thread waits - for the decoder, for the encoders, or on the writer
+    const bool timing = getenv("PPHAP_TIMING") != nullptr;
+    double waitRead = 0, waitEncode = 0, writing = 0, waitRoom = 0;
+    auto secondsSince = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    };
+
+    // 1.7.0 (after kit 26): CPU help measured, not estimated. Frames that find every GPU slot busy go to the
+    // CPU or wait for the GPU; which is faster depends on everything else the cores do (decoding, copies,
+    // compression). So: frames 0-111 GPU only, 112-175 with the CPU helping (kept short: on a laptop it is slower); the
+    // write rate over frames 40-87 and 136-175 (each window fully inside its phase, with every frame in progress from the same phase)
+    // decides, and the faster stays for the rest. Clips under 200 frames stay GPU only.
+    // 1.7.0 release (kit 41, i7-13700K + RTX 3080, and the RTX 3060 laptop): the CPU never won - Hap R 535 ms a
+    // frame on the CPU against ~19 ms of GPU work - while the trial itself cost speed (Hap Q 62 fps instead of
+    // 80) and made Hap R files differ run to run (frames the CPU took). So GPU only is the default (frames go
+    // to the CPU only when no GPU can take them); the trial runs only with PPHAP_GPU_SPLIT=trial (tests, e.g.
+    // a many-core workstation).
+    const int kTrialB = 112, kTrialEnd = 176, kWinA0 = 39, kWinA1 = 87, kWinB0 = 135, kWinB1 = 175;
+    const char* splitEnv = getenv("PPHAP_GPU_SPLIT");
+    const bool gpuOnlyEnv = getenv("PPHAP_GPU_ONLY") && *getenv("PPHAP_GPU_ONLY") == '1';
+    const bool splitTrial = gpubc7::mode() != gpubc7::Mode::Off && !gpuOnlyEnv && splitEnv && std::string(splitEnv) == "trial" &&
+                            (src->totalFrames < 0 || src->totalFrames >= 200) && (o.maxFrames < 0 || o.maxFrames >= 200);
+    std::vector<double> writeTimes;           // seconds since start, frames 0 .. kTrialEnd - 1 (writer thread)
+    std::atomic<bool> splitDecided{ false };
+    double trialFpsA = 0, trialFpsB = 0;
+    const bool splitFixed = splitEnv && (std::string(splitEnv) == "always" || std::string(splitEnv) == "never");
+    if (gpubc7::mode() != gpubc7::Mode::Off && !splitFixed) gpubc7::setCpuHelp(false);   // GPU only (the trial may change it)
+    const auto tStart = std::chrono::steady_clock::now();
+
+    // 1.7.0: frames are written on their own thread, in order, so writing a frame (up to 40% of the time on a
+    // laptop disk) never stops new frames from being handed to the encoders
+    std::mutex qm;
+    std::condition_variable qChanged;
+    bool producerDone = false;
+    size_t writing1 = 0;                   // the frame the writer has taken off the queue (0 or 1)
+    std::exception_ptr writerError;
+    auto writeFrame = [&](std::future<std::vector<uint8_t>>& fut) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> encoded = fut.get();   // rethrows encode errors
+        waitEncode += secondsSince(t0);
+        t0 = std::chrono::steady_clock::now();
         writer->writeVideoFrame(encoded.data(), encoded.size());
+        writing += secondsSince(t0);
         ++framesWritten;
         if (framesWritten == 1) firstWritten = std::chrono::steady_clock::now();
         if (audio)   // audio up to the end of this frame
@@ -1745,41 +1949,112 @@ int main(int argc, char** argv)
         bytesWritten += encoded.size();
         auto now = std::chrono::steady_clock::now();
         if (now - lastReport >= period) { lastReport = now; progress.emit(framesWritten, bytesWritten, false); }
+        if (splitTrial && framesWritten <= kTrialEnd) {
+            writeTimes.push_back(std::chrono::duration<double>(now - tStart).count());
+            if (framesWritten == kTrialEnd) {
+                trialFpsA = (kWinA1 - kWinA0) / std::max(1e-9, writeTimes[kWinA1] - writeTimes[kWinA0]);
+                trialFpsB = (kWinB1 - kWinB0) / std::max(1e-9, writeTimes[kWinB1] - writeTimes[kWinB0]);
+                gpubc7::setCpuHelp(trialFpsB > trialFpsA * 1.05);   // the CPU must add a clear 5%
+                splitDecided = true;
+            }
+        }
+    };
+    std::thread writerThread([&] {
+        for (;;) {
+            std::future<std::vector<uint8_t>> next;
+            {
+                std::unique_lock<std::mutex> lock(qm);
+                qChanged.wait(lock, [&] { return !inFlight.empty() || producerDone; });
+                if (inFlight.empty()) return;
+                next = std::move(inFlight.front());
+                inFlight.pop_front();
+                writing1 = 1;
+            }
+            try {
+                writeFrame(next);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(qm);
+                writerError = std::current_exception();
+                writing1 = 0;
+                qChanged.notify_all();
+                return;
+            }
+            std::lock_guard<std::mutex> lock(qm);
+            writing1 = 0;
+            qChanged.notify_all();
+        }
+    });
+    auto finishWriter = [&]() {
+        { std::lock_guard<std::mutex> lock(qm); producerDone = true; }
+        qChanged.notify_all();
+        if (writerThread.joinable()) writerThread.join();
     };
 
     int exitCode = 0;
     try {
-        std::vector<uint8_t> frame;
-        while (!g_stop && (o.maxFrames < 0 || framesRead < o.maxFrames) && src->read(frame)) {
+        Frame frame;
+        auto tRead = std::chrono::steady_clock::now();
+        while (!g_stop && (o.maxFrames < 0 || framesRead < o.maxFrames) && src->readFrame(frame)) {
+            waitRead += secondsSince(tRead);
+            if (splitTrial && framesRead == kTrialB && !splitDecided) gpubc7::setCpuHelp(true);
             ++framesRead;
             std::unique_ptr<EncoderJob> job;
             {
                 std::lock_guard<std::mutex> lock(encMutex);
                 job = encoder->create();
             }
-            auto data = std::make_shared<std::vector<uint8_t>>(std::move(frame));
-            frame = std::vector<uint8_t>();
-            inFlight.push_back(std::async(std::launch::async, [w, data, j = std::shared_ptr<EncoderJob>(std::move(job))]() mutable {
-                j->copyExternalToLocal(data->data(), size_t(w) * 4,
+            auto data = std::make_shared<Frame>(std::move(frame));
+            frame = Frame();
+            auto fut = std::async(std::launch::async, [data, keepFrames, j = std::shared_ptr<EncoderJob>(std::move(job))]() mutable {
+                j->copyExternalToLocal(data->data, data->stride,
                                        FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft));
-                data.reset();   // 1.2.1: the job has its own copy now
+                if (!keepFrames) data.reset();   // 1.2.1: the job has its own copy now (an in-process frame goes back to ffmpeg)
                 EncodeOutput out;
                 j->encode(out);
+                data.reset();                    // 1.7.0: with the GPU, the frame was read during encode
                 return std::move(out.buffer);
-            }));
-            while (inFlight.size() >= maxInFlight) writeOne();
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            {
+                std::unique_lock<std::mutex> lock(qm);
+                inFlight.push_back(std::move(fut));
+                qChanged.notify_all();
+                // room for the next frame: at most maxInFlight frames encoding or waiting to be written
+                qChanged.wait(lock, [&] { return writerError || inFlight.size() + writing1 < maxInFlight; });
+                if (writerError) break;
+            }
+            waitRoom += secondsSince(t0);
+            tRead = std::chrono::steady_clock::now();
         }
-        while (!inFlight.empty()) writeOne();
+        finishWriter();   // writes what is still in progress
+        if (writerError) std::rethrow_exception(writerError);
         writer->flush();
         writer->writeTrailer();
         writer->close();
-    } catch (const std::exception& e) {
+    } catch (...) {   // (any exception: the writer thread must be joined either way)
+        finishWriter();
         while (!inFlight.empty()) { try { inFlight.front().get(); } catch (...) {} inFlight.pop_front(); }
-        fprintf(stderr, "\npphap: error: %s\n", e.what());
+        std::string what = "unknown error";
+        try { throw; } catch (const std::exception& e) { what = e.what(); } catch (...) {}
+        fprintf(stderr, "\npphap: error: %s\n", what.c_str());
         exitCode = 1;
     }
 
     progress.emit(framesWritten, bytesWritten, true);
+    if (!o.quiet && splitDecided && gpubc7::framesEncoded() > 0)
+        fprintf(stderr, "pphap: GPU only %.1f fps, with the CPU helping %.1f fps: %s for the rest\n",
+                trialFpsA, trialFpsB, gpubc7::cpuHelp() ? "CPU helping" : "GPU only");
+    if (timing && !o.quiet && framesWritten > 0) {
+        const double wall = secondsSince(progress.start);
+        fprintf(stderr, "pphap: timing: %.2f s for %lld frames (%.2f fps); frames in progress at most %zu\n",
+                wall, framesWritten, framesWritten / wall, maxInFlight);
+        fprintf(stderr, "pphap: timing: handing out frames: waiting for decoded frames %.2f s (%.0f%%), for room among the frames in progress %.2f s (%.0f%%)\n",
+                waitRead, 100 * waitRead / wall, waitRoom, 100 * waitRoom / wall);
+        fprintf(stderr, "pphap: timing: writer thread: waiting for the next encoded frame %.2f s (%.0f%%), writing %.2f s (%.0f%%)\n",
+                waitEncode, 100 * waitEncode / wall, writing, 100 * writing / wall);
+        const std::string g = gpubc7::timingReport(wall);
+        if (!g.empty()) fprintf(stderr, "pphap: timing: %s\n", g.c_str());
+    }
 #ifdef _WIN32
     // where the CPU time went (the decoder's pipes are closed when src goes away)
     if (!o.quiet && framesWritten > 0 && getenv("PPHAP_CPU_REPORT")) {

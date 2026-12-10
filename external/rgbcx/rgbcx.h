@@ -64,6 +64,7 @@
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <vector>
 #include <algorithm>
 #include <assert.h>
 #include <limits.h>
@@ -150,6 +151,10 @@ namespace rgbcx
 	// Important: If you encode textures for a specific vendor's GPU's, beware that using that texture data on other GPU's may result in ugly artifacts. 
 	// Encode to cBC1Ideal unless you know the texture data will only be deployed or used on a specific vendor's GPU.
 	void init(bc1_approx_mode mode = bc1_approx_mode::cBC1Ideal);
+	// PixelPress HAP 1.7.0: BC1 tables for the GPU encoder (codec/shaders/bc1_encode.comp)
+	void pp_export_bc1_tables(std::vector<uint32_t>& out);
+	uint32_t pp_bc1_max_total_orderings4();
+	void pp_init_once();   // init(cBC1Ideal) once, thread safe
 
 	// Optimally encodes a solid color block to BC1 format.
 	void encode_bc1_solid_block(void* pDst, uint32_t fr, uint32_t fg, uint32_t fb, bool allow_3color);

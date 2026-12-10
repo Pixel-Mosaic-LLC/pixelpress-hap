@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PixelPress HAP 1.6.0: patches FFmpeg 7.1.1's fftools so ffmpeg can run inside pphap (ppdecode).
+"""PixelPress HAP 1.6.0 (packet hook takes the AVPacket since 1.7.0): patches FFmpeg 7.1.1's fftools so ffmpeg can run inside pphap (ppdecode).
 Usage: patch-fftools.py <FFmpeg source dir>. Idempotent. Every change is inside #ifdef PPDECODE, so
 the same files still build the normal ffmpeg program. LGPL: these patched files ship in the source zip."""
 import sys, pathlib
@@ -39,8 +39,8 @@ patch('cmdutils.c', [
 # ffmpeg_mux.c: each packet goes to pphap instead of the output file
 patch('ffmpeg_mux.c', [
     ('    ret = av_interleaved_write_frame(s, pkt);\n    if (ret < 0) {\n        av_log(ost, AV_LOG_ERROR,\n               "Error submitting a packet to the muxer: %s\\n",',
-     '#ifdef PPDECODE\n    {\n        extern int ppff_hook_packet(const uint8_t *data, size_t size);\n'
-     '        ret = ppff_hook_packet(pkt->data, pkt->size) < 0 ? AVERROR_EXIT : 0;\n'
+     '#ifdef PPDECODE\n    {\n        extern int ppff_hook_packet(AVPacket *pkt);\n'
+     '        ret = ppff_hook_packet(pkt) < 0 ? AVERROR_EXIT : 0;\n'
      '        av_packet_unref(pkt);\n        if (ret < 0)\n            goto fail;\n        return 0;\n    }\n#endif\n'
      '    ret = av_interleaved_write_frame(s, pkt);\n    if (ret < 0) {\n        av_log(ost, AV_LOG_ERROR,\n               "Error submitting a packet to the muxer: %s\\n",'),
 ])

@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include "util.hpp"
+#include "gpu_bc7.hpp"
+#include "texture_converter.hpp"
+#include "texture_hq.hpp"
 
 int roundUpToMultipleOf4(int n)
 {
@@ -271,12 +274,40 @@ static void copy16Band(const uint8_t* data, size_t stride, int w, int h, int y0,
     }
 }
 
+// 8-bit ARGB top-left -> rgbaTopLeftOrigin_ (whole 32-bit pixels: bytes A R G B -> R G B A)
+void HapEncoderJob::copyArgbTopLeft(const uint8_t* data, size_t stride)
+{
+    const int w = frameSize_.width, h = frameSize_.height;
+    rgbaTopLeftOrigin_.resize(size_t(w) * h * 4);
+    forEachBand(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(data + size_t(y) * stride);
+            uint32_t* dst = reinterpret_cast<uint32_t*>(&rgbaTopLeftOrigin_[size_t(y) * w * 4]);
+            for (int x = 0; x < w; ++x) {
+                uint32_t v;
+                memcpy(&v, src + x, 4);
+                v = (v >> 8) | (v << 24);
+                memcpy(dst + x, &v, 4);
+            }
+        }
+    });
+}
+
 void HapEncoderJob::doCopyExternalToLocal(
     const uint8_t *data, size_t stride, FrameFormat format)
 {
     const int w = frameSize_.width, h = frameSize_.height;
     rgbaTopLeftOrigin_.resize(size_t(w) * h * 4);
     have16_ = false;
+    ext_ = nullptr;
+    // 1.7.0: pphap's 8-bit ARGB frames stay where they are until doEncode, which hands them straight to
+    // the GPU (no noise and no quality report: those work on the RGBA copy)
+    if (keepExternalFrames() && noise_ <= 0.f && !qualityReportEnabled() && gpubc7::mode() != gpubc7::Mode::Off &&
+        format == FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft)) {
+        ext_ = data;
+        extStride_ = stride;
+        return;
+    }
     const bool bottomLeft = (format & FrameOriginMask) == FrameOrigin_BottomLeft;
     if (noise_ > 0.f) {
         frameNumber_ = frameCounter_ ? frameCounter_->fetch_add(1) : 0;   // frames arrive in order here
@@ -306,7 +337,11 @@ void HapEncoderJob::doCopyExternalToLocal(
     // 1.3.2: likewise 8-bit BGRA bottom-left, what Premiere Pro / Media Encoder send.
     const bool argbTL = format == FrameFormat(ChannelFormat_U8 | ChannelLayout_ARGB | FrameOrigin_TopLeft);
     const bool bgraBL = format == FrameFormat(ChannelFormat_U8 | ChannelLayout_BGRA | FrameOrigin_BottomLeft);
-    if (argbTL || bgraBL) {
+    if (argbTL) {
+        copyArgbTopLeft(data, stride);
+        return;
+    }
+    if (bgraBL) {
         forEachBand(h, [&](int y0, int y1) {
             for (int y = y0; y < y1; ++y) {
                 const uint32_t* src = reinterpret_cast<const uint32_t*>(data + size_t(y) * stride);
@@ -392,9 +427,27 @@ void HapEncoderJob::doEncode(EncodeOutput& out)
     if (noise_ > 0.f)
         addNoise();
 
+    // 1.7.0: textures the GPU takes straight from pphap's frame; the RGBA copy only if any is left for the CPU
+    std::array<bool, 2> done = { false, false };
+    bool triedGpu = false;
+    if (ext_) {
+        gpubc7::Source s;
+        s.data = ext_; s.stride = extStride_; s.w = frameSize_.width; s.h = frameSize_.height; s.argb = true;
+        bool all = true;
+        for (unsigned int i = 0; i < count_; ++i) {
+            done[i] = converters_[i]->convertOnGpu(s, buffers_[i]);
+            all = all && done[i];
+        }
+        if (!all) copyArgbTopLeft(ext_, extStride_);
+        ext_ = nullptr;
+        triedGpu = true;
+    }
+
     // convert input texture from rgba to <subcodec defined> dxt [+ dxt]
     for (unsigned int i = 0; i < count_; ++i)
     {
+        if (done[i]) continue;
+        GpuTriedScope tried(triedGpu);   // (the GPU just said no for this frame: don't ask it again)
         converters_[i]->convert(
             &rgbaTopLeftOrigin_[0],
             ycocg_,
@@ -432,4 +485,15 @@ void HapEncoderJob::doEncode(EncodeOutput& out)
 size_t HapEncoderJob::getMaxEncodedSize() const
 {
     return HapMaxEncodedLength(count_, const_cast<unsigned long*>(&sizes_[0]), const_cast<unsigned int*>(&textureFormats_[0]), const_cast<unsigned int*>(&chunkCounts_[0]));
+}
+
+// PixelPress 1.7.0: the plugins' "Use GPU" setting (see codec_registration.hpp). Hap R on the GPU is Fast
+// (the early exit, one nudge round: the CPU encoder's quality, kit 39). A frame waits for a GPU slot instead
+// of going to the CPU (on a laptop the CPU slowed the GPU down: kits 26-28); the default GPU is the one with
+// the most video memory.
+void ppConfigurePluginGpu(bool on)
+{
+    gpubc7::setMode(on ? gpubc7::Mode::On : gpubc7::Mode::Off);
+    gpubc7::setBc7EasyLimit(16u);
+    gpubc7::setCpuHelp(false);
 }

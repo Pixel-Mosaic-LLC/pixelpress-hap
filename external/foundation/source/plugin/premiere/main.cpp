@@ -670,6 +670,12 @@ static void renderAndWriteAllVideo(exDoExportRec* exportInfoP, prMALError& error
     // 1.3.0: anti-banding noise; with it on, Premiere renders 16-bit frames so the noise also
     // dithers the step down to 8 bits
     const float noise = getNoiseSetting(settings->exportParamSuite, exID);
+    {   // 1.7.0: GPU encoding
+        const bool gpuOn = getGpuSetting(settings->exportParamSuite, exID);
+        ppConfigurePluginGpu(gpuOn);
+        if (gpuOn)
+            settings->logMessage("GPU encoding on");
+    }
     settings->deepFrames = noise > 0.f;
     if (noise > 0.f)
         settings->logMessage("anti-banding noise: " + std::to_string(noise) + "%");
