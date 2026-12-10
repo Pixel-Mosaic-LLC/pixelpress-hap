@@ -60,7 +60,8 @@ std::string description();
 bool encode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
 
 // Like encode(), but returns false at once when the GPU already has as many frames as it takes
-// (3): the caller then encodes this frame on the CPU, so GPU and CPU work side by side.
+// (3): the caller then encodes this frame on the CPU, so GPU and CPU work side by side (used only when the
+// CPU helps: PPHAP_GPU_SPLIT=always or trial; by default frames wait for the GPU, see gpuOnly()).
 bool tryEncode(const uint8_t* rgba, int w, int h, uint8_t* blocksOut);
 
 // 1.5.0: Hap Q (scaled YCoCg-DXT5, 16 bytes per block) from padded RGBA (w, h multiples of 4), with

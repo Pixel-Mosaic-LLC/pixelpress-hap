@@ -258,9 +258,9 @@ private:
 	{
 		outputBuffer.resize(size());
 		// GPU encoder, for the Fast setting (the default) only: more accurate than the CPU's Fast on
-		// every test picture. GPU and CPU work side by side: a frame goes to the GPU when it has room
-		// (up to 3 frames), otherwise it is encoded on the CPU like any other frame, so the GPU only
-		// ever adds speed. PPHAP_GPU_ONLY=1 (tests): every frame waits for the GPU instead.
+		// every test picture. Since 1.7.0 every frame waits for the GPU (gpubc7::gpuOnly()); with the
+		// CPU helping (PPHAP_GPU_SPLIT=always / trial) a frame goes to the GPU when it has room (up to 3
+		// frames) and is otherwise encoded on the CPU like any other frame.
 		if (quality_ == kSquishEncoderFastQuality && gpubc7::mode() != gpubc7::Mode::Off && useGpu()) {
 			if (!gpuTriedThisFrame()) {
 				gpubc7::Source s;
@@ -304,10 +304,9 @@ private:
 
 	// Auto: before the first frame, time the GPU against an estimate of the CPU (one band on one
 	// thread, scaled to the frame and the cores), both on the same built-in test picture (gradients +
-	// noise; the first frame is often black and far quicker on the CPU than typical frames). The GPU
-	// joins in when it takes less than 3x as long per frame as the CPU: then it adds speed without
-	// holding up the frames written in order behind its own (at least 4 frames are in flight).
-	// On: the GPU always joins in.
+	// noise; the first frame is often black and far quicker on the CPU than typical frames). Hap R goes
+	// to the GPU unless it takes 3x as long per frame as the CPU (the limit dates from 1.4.1, when CPU and
+	// GPU shared the frames; since 1.7.0 the GPU takes every frame it can). On: always the GPU.
 	bool useGpu()
 	{
 		if (!gpubc7::available()) {

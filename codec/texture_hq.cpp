@@ -142,7 +142,7 @@ double secondsSince(std::chrono::steady_clock::time_point t0)
 }
 
 // 1.7.0: Hap and Hap Alpha on the GPU too (codec/shaders/bc1_encode.comp, the same bytes as rgbcx here),
-// side by side with the CPU like Hap Q
+// handled like Hap Q (GPU only by default: see gpubc7::gpuOnly)
 class Bc1Converter : public TextureConverter {
 public:
     Bc1Converter(const FrameSize& fs, int quality) : TextureConverter(fs), level_(bc1Level(quality)) { initRgbcx(); }

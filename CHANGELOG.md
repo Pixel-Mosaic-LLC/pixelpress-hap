@@ -1,6 +1,6 @@
 # PixelPress HAP changelog
 
-## 1.7.0 — not released yet — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
+## 1.7.0 — 2026-12-10 — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
   never made GPU encoding faster (Hap R: 535 ms a frame on the CPU, ~19 ms of GPU work), while the trial
   cost speed and made Hap R files differ from run to run. With the GPU on,
@@ -109,7 +109,7 @@
   the new library, or 1.7.0 with the old one, falls back to the ffmpeg program); it is built with
   D3D11VA / DXVA2 (Windows) and VideoToolbox (Mac).
 
-## 1.6.0 — not released yet — in-process decoding
+## 1.6.0 — 2026-12-06 (first published with 1.7.0) — in-process decoding
 - **pphap decodes in its own process** with the new **ppdecode** library (`ppdecode.dll` /
   `libppdecode.dylib`, next to pphap; `scripts/build-ppdecode.sh`, `tools/ppdecode/`). ppdecode is
   FFmpeg 7.1.1's own command-line program built as a library: pphap gives it the same arguments it
