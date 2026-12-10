@@ -22,6 +22,14 @@ extern "C" {
 #include <thread>
 #include <string>
 
+static std::atomic<bool> g_keepExternal{ false };
+static thread_local bool t_gpuTried = false;
+void setKeepExternalFrames(bool on) { g_keepExternal = on; }
+bool keepExternalFrames() { return g_keepExternal; }
+bool gpuTriedThisFrame() { return t_gpuTried; }
+GpuTriedScope::GpuTriedScope(bool on) : prev(t_gpuTried) { t_gpuTried = on; }
+GpuTriedScope::~GpuTriedScope() { t_gpuTried = prev; }
+
 static int roundUpToMultipleOf4(int n)
 {
 	return (n + 3) & ~3;
@@ -249,15 +257,33 @@ private:
 		std::vector<uint8_t>& outputBuffer) override
 	{
 		outputBuffer.resize(size());
-		// 1.2.0: the GPU encoder, for the Fast setting (the default) only: it is more accurate than the
-		// CPU's Fast on every test clip, but not more accurate than Normal / High
-		if (quality_ == kSquishEncoderFastQuality && gpubc7::mode() != gpubc7::Mode::Off) {
-			const uint8_t* padded = paddedFrame(in_rgba);
-			if (useGpu(padded) && gpubc7::encode(padded, blocksWide() * 4, blocksHigh() * 4, outputBuffer.data()))
-				return;
+		// GPU encoder, for the Fast setting (the default) only: more accurate than the CPU's Fast on
+		// every test picture. Since 1.7.0 every frame waits for the GPU (gpubc7::gpuOnly()); with the
+		// CPU helping (PPHAP_GPU_SPLIT=always / trial) a frame goes to the GPU when it has room (up to 3
+		// frames) and is otherwise encoded on the CPU like any other frame.
+		if (quality_ == kSquishEncoderFastQuality && gpubc7::mode() != gpubc7::Mode::Off && useGpu()) {
+			if (!gpuTriedThisFrame()) {
+				gpubc7::Source s;
+				s.data = in_rgba; s.stride = size_t(frameSize().width) * 4; s.w = frameSize().width; s.h = frameSize().height;
+				if (gpubc7::encodeBC7(s, outputBuffer.data(), gpubc7::gpuOnly())) return;   // (the GPU pads the frame)
+			}
+			// 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
+			const auto t0 = std::chrono::steady_clock::now();
+			encodeCpu(in_rgba, outputBuffer.data());
+			gpubc7::noteCpuFrame(gpubc7::Work::BC7, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+			return;
 		}
 		encodeCpu(in_rgba, outputBuffer.data());
 	}
+
+	// 1.7.0: straight from pphap's frame
+	bool doConvertOnGpu(const gpubc7::Source& src, std::vector<uint8_t>& outputBuffer) override
+	{
+		if (quality_ != kSquishEncoderFastQuality || gpubc7::mode() == gpubc7::Mode::Off || !useGpu()) return false;
+		outputBuffer.resize(size());
+		return gpubc7::encodeBC7(src, outputBuffer.data(), gpubc7::gpuOnly());
+	}
+
 
 	// the frame padded to whole 4x4 blocks by repeating the last column / row (as the CPU path does).
 	// One converter serves frames encoded on several threads at once, so the buffer is per thread.
@@ -277,10 +303,11 @@ private:
 	}
 
 	// Auto: before the first frame, time the GPU against an estimate of the CPU (one band on one
-	// thread, scaled to the frame and the cores) and keep the faster one for the rest of the session.
-	// Both are timed on the same built-in test picture (gradients + noise), not on the first frame,
-	// which is often black and far quicker on the CPU than typical frames. On: always the GPU.
-	bool useGpu(const uint8_t* /*padded*/)
+	// thread, scaled to the frame and the cores), both on the same built-in test picture (gradients +
+	// noise; the first frame is often black and far quicker on the CPU than typical frames). Hap R goes
+	// to the GPU unless it takes 3x as long per frame as the CPU (the limit dates from 1.4.1, when CPU and
+	// GPU shared the frames; since 1.7.0 the GPU takes every frame it can). On: always the GPU.
+	bool useGpu()
 	{
 		if (!gpubc7::available()) {
 			static std::once_flag noted;
@@ -320,9 +347,9 @@ private:
 			// only chosen when it is clearly faster
 			const double cores = std::max(1.0, 0.6 * double(std::max(1u, std::thread::hardware_concurrency())));
 			const double cpuMs = bandMs * double(bh) / double(rows) / cores;
-			gpuFaster = ok && gpuMs < cpuMs;
+			gpuFaster = ok && gpuMs < 3 * cpuMs;
 			fprintf(stderr, "pphap: Hap R encoder: %s - GPU %s %.1f ms/frame, CPU about %.1f ms/frame\n",
-			        gpuFaster ? "GPU" : "CPU", gpubc7::description().c_str(), gpuMs, cpuMs);
+			        gpuFaster ? "CPU + GPU together" : "CPU only", gpubc7::description().c_str(), gpuMs, cpuMs);
 		});
 		return gpuFaster;
 	}

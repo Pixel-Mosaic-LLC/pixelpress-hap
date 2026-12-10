@@ -451,6 +451,13 @@ static unsigned int hap_encode_texture(const void *inputBuffer, unsigned long in
         {
             top_section_header_length = 8U;
         }
+        // PixelPress HAP 1.3.4: Snappy chunks are kept even when they come out larger than the
+        // input (see below), so size the header for Snappy's worst case too
+        if (compressor == HapCompressorSnappy
+            && (snappy_max_compressed_length(inputBufferBytes / chunkCount + 1) * chunkCount + decode_instructions_length + 4) > kHapUInt24Max)
+        {
+            top_section_header_length = 8U;
+        }
 
         second_stage_compressor_table = ((uint8_t *)outputBuffer) + top_section_header_length + 4 + 4;
         chunk_size_table = ((uint8_t *)outputBuffer) + top_section_header_length + 4 + 4 + chunkCount + 4;
@@ -494,7 +501,11 @@ static unsigned int hap_encode_texture(const void *inputBuffer, unsigned long in
                 }
             }
 
-            if (compressor == HapCompressorNone || chunk_packed_length >= chunk_size)
+            // PixelPress HAP 1.3.4: Snappy chunks are always stored as Snappy, even the rare one that
+            // doesn't shrink (detailed grain, noise): some Hap players (Smart Preso's current decoder)
+            // read only Snappy chunks, never the "uncompressed" ones the Hap spec also allows. Every
+            // Hap player reads Snappy; a chunk that doesn't shrink grows by well under 1%.
+            if (compressor == HapCompressorNone || (compressor != HapCompressorSnappy && chunk_packed_length >= chunk_size))
             {
                 // store the chunk uncompressed
                 memcpy(compressed_data, chunk_input_start, chunk_size);
@@ -512,8 +523,8 @@ static unsigned int hap_encode_texture(const void *inputBuffer, unsigned long in
             compress_buffer_remaining -= chunk_packed_length;
         }
 
-        if (top_section_length < inputBufferBytes + top_section_header_length)
-        {
+        if (compressor == HapCompressorSnappy || top_section_length < inputBufferBytes + top_section_header_length)
+        {   // 1.3.4: Snappy frames always stay in the chunked Snappy form (see above)
             // use the complex storage because snappy compression saved space
             storedCompressor = kHapCompressorComplex;
         }

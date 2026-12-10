@@ -4,6 +4,9 @@
 #include <vector>
 #include <array>
 #include <string>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
 
 
 #include <Windows.h>
@@ -20,7 +23,11 @@ enum : int32_t {
     OUT_Quality_Menu = 5,
     OUT_Quality_Label = 6,
     OUT_ChunkCount_Menu = 7,
-    OUT_ChunkCount_Label = 8
+    OUT_ChunkCount_Label = 8,
+    OUT_Noise_Menu = 9,          // PixelPress 1.3.1: 0-5 %
+    OUT_Noise_Label = 10,
+    OUT_Gpu_Menu = 11,           // PixelPress 1.7.0: Off / On
+    OUT_Gpu_Label = 12
 };
 
 
@@ -32,6 +39,26 @@ static WORD	g_item_clicked = 0;
 static LRESULT g_SubType = 0;
 static LRESULT g_Quality = 0;
 static LRESULT g_ChunkCount = 0;
+static float g_Noise = 0.f;
+static int g_Gpu = 0;
+
+static void fillMenu(HWND hwndDlg, int id, const char* const* labels, int count, int current)
+{
+    HWND menu = GetDlgItem(hwndDlg, id);
+    for (int n = 0; n < count; ++n) {
+        LRESULT i = SendMessageA(menu, CB_ADDSTRING, 0, (LPARAM)labels[n]);
+        SendMessage(menu, CB_SETITEMDATA, (WPARAM)i, (LPARAM)n);
+        if (n == current)
+            SendMessage(menu, CB_SETCURSEL, (WPARAM)i, 0);
+    }
+}
+
+static int readMenu(HWND hwndDlg, int id, int fallback)
+{
+    HWND menu = GetDlgItem(hwndDlg, id);
+    LRESULT cur_sel = SendMessage(menu, (UINT)CB_GETCURSEL, 0, 0);
+    return cur_sel == CB_ERR ? fallback : (int)SendMessage(menu, (UINT)CB_GETITEMDATA, (WPARAM)cur_sel, 0);
+}
 
 static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM lParam) 
 {
@@ -132,6 +159,21 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
                         ShowWindow(label, SW_HIDE);
                     }
                 }
+                {   // 1.3.1: anti-banding noise, 0-5 %
+                    HWND menu = GetDlgItem(hwndDlg, OUT_Noise_Menu);
+                    const int cur = (int)std::lround(g_Noise);
+                    const char* label[] = { "0% (off)", "1%", "2%", "3%", "4%", "5%" };
+                    for (int n = 0; n <= (int)kUiNoiseMax; ++n) {
+                        LRESULT i = SendMessageA(menu, CB_ADDSTRING, 0, (LPARAM)label[n]);
+                        SendMessage(menu, CB_SETITEMDATA, (WPARAM)i, (LPARAM)n);
+                        if (n == cur)
+                            SendMessage(menu, CB_SETCURSEL, (WPARAM)i, 0);
+                    }
+                }
+                {   // 1.7.0: GPU encoding
+                    static const char* const gpu[] = { "Off", "On" };
+                    fillMenu(hwndDlg, OUT_Gpu_Menu, gpu, 2, g_Gpu);
+                }
             } while(0);
 
 
@@ -140,7 +182,6 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
 
         case WM_COMMAND: 
 			g_item_clicked = LOWORD(wParam);
-
             switch (LOWORD(wParam)) 
             { 
                 case OUT_OK: 
@@ -176,6 +217,15 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
                             if (cur_sel != CB_ERR)
                                 g_ChunkCount = (int)SendMessage(menu, (UINT)CB_GETITEMDATA, (WPARAM)cur_sel, (LPARAM)0);
                         }
+
+                        // 1.3.1: noise percentage from the dropdown
+                        {
+                            HWND menu = GetDlgItem(hwndDlg, OUT_Noise_Menu);
+                            LRESULT cur_sel = SendMessage(menu, (UINT)CB_GETCURSEL, 0, 0);
+                            if (cur_sel != CB_ERR)
+                                g_Noise = (float)SendMessage(menu, (UINT)CB_GETITEMDATA, (WPARAM)cur_sel, 0);
+                        }
+                        g_Gpu = readMenu(hwndDlg, OUT_Gpu_Menu, g_Gpu);              // 1.7.0
 					}while(0);
 
 					//PostMessage((HWND)hwndDlg, WM_QUIT, (WPARAM)WA_ACTIVE, lParam);
@@ -188,12 +238,14 @@ static BOOL CALLBACK DialogProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
 } 
 
 bool
-ui_OutDialog(Codec4CC& subType, int& quality, int &chunkCount, void *platformSpecific)
+ui_OutDialog(Codec4CC& subType, int& quality, int &chunkCount, float& noise, int& gpu, void *platformSpecific)
 {
+    g_Gpu = gpu;
 	// set globals
     g_SubType = reinterpret_cast<DWORD&>(subType);
 	g_Quality = quality;
     g_ChunkCount = chunkCount;
+    g_Noise = noise;
 
     // do dialog
     HWND* hwndOwner = (HWND *)platformSpecific;
@@ -212,6 +264,8 @@ ui_OutDialog(Codec4CC& subType, int& quality, int &chunkCount, void *platformSpe
 		
         if (codec.details().hasChunkCount)
             chunkCount = (int)g_ChunkCount;
+        noise = g_Noise;
+        gpu = g_Gpu;
 
         return true;
 	}

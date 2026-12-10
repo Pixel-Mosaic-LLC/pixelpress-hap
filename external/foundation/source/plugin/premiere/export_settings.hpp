@@ -43,4 +43,5 @@ typedef struct ExportSettings
 	PrSDKWindowSuite* windowSuite;
 	PrSDKAudioSuite* audioSuite;
 	PrSDKSequenceAudioSuite1* sequenceAudioSuite;
+    bool deepFrames = false;   // 1.3.0: ask Premiere for 16-bit frames (high-bit codecs, or noise on)
 } ExportSettings;

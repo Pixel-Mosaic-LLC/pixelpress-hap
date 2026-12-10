@@ -14,6 +14,7 @@ Built on the BSD-licensed [disguise HAP encoder for Adobe CC](https://github.com
 | **Apple Silicon** | arm64 build, `CodeMacARM64` PiPL entry for After Effects, no x86 SIMD flags, no Boost (macOS 11 std::filesystem), FFmpeg 4.4 |
 | **Coexists with the disguise plugin** | own plugin names/IDs (`PPHAP…`, `com.pixelmosaic.PixelPressHAP`); its installers no longer delete the disguise plugin |
 | **Quality setting** | Fast / Normal / High (slow) for every format |
+| **Anti-banding noise** (1.3) | optional grain added while encoding, matched to After Effects' Noise effect: 0-5% dropdown (off by default) in After Effects, Premiere Pro and Media Encoder; `pphap -noise PCT` on the command line |
 | **Build tooling** | one-command Mac & Windows builds (local, or GitHub Actions) |
 
 ## What's new in 1.1 — colour accuracy
@@ -136,16 +137,23 @@ long as the video, so trims stay in sync.
 In / out points (1.1.5): `-ss TIME`, `-to TIME`, `-t DURATION` (seconds or `[HH:]MM:SS[.ms]`); the
 first frame is the first one at or after `-ss`, the last the last one before `-to`, and `total_frames` /
 `percent` count only that range.
-Other options: `-quality fast|normal|high`, `-gpu off|auto|on` (experimental, below), `-chunks N`, `-alpha 0|1`, `-threads N`, `-frames:v N`,
+Other options: `-noise PCT` (anti-banding grain, 1.3+; off by default), `-quality fast|normal|high`, `-gpu off|auto|on` (GPU encoding, below), `-chunks N`, `-alpha 0|1`, `-threads N`, `-frames:v N`,
 `-y`/`-n`, `-nostats`, `-loglevel quiet`, `-h`. Colour (1.1): `-colorspace`, `-color_range`,
 `-colorconv accurate|legacy`, `-engine accurate|legacy`, `-legacy`, `-psnr`.
 
-**GPU encoding (experimental, off by default since 1.2.1).** `-gpu auto|on` runs Hap R at
-`-quality fast` through a Vulkan compute shader (`codec/shaders/bc7_encode.comp`). Measured on an
-RTX 3080 against an i7-13700K it was about 10x slower than the CPU encoder and slightly less
-accurate on real footage (52.1 vs 52.5 dB), so 1.2.1 leaves it off. `-gpu auto` times both
-before the first frame and keeps the faster; `-gpu on` forces it; `PPHAP_GPU=off|auto|on` sets the
-same for programs that start pphap. A frame the GPU fails on is encoded on the CPU.
+**GPU encoding (Windows; off by default).** `-gpu on` encodes on the graphics card through Vulkan
+compute shaders (`codec/shaders/`): Hap, Hap Alpha, Hap Q and Hap Q Alpha at any quality, byte-identical
+to the CPU encoder, and Hap R at `-quality fast`, at the CPU encoder's quality (48.42 vs 48.46 dB on the
+release test clip) and the same file on every run. Frames wait for the GPU; the CPU encodes only frames
+no GPU can take (larger than its buffer limit), or everything when there's no usable GPU. `-gpu auto` is
+the same, except Hap R stays on the CPU if a test before the first frame finds the GPU more than 3x
+slower than the CPU. `-gpu_device` picks the card(s) (default: the strongest, a graphics card before
+integrated graphics), `-list_gpus` lists them, and `-hwdec on` also decodes H.264 / HEVC / VP9 / AV1
+sources on the card. `PPHAP_GPU=off|auto|on` sets the default for programs that start pphap.
+RTX 3080 + i7-13700K, 4K, 1.6.0 -> 1.7.0: Hap 57 -> 97 fps, Hap Alpha 55 -> 90, Hap Q 47 -> 64,
+Hap R 40 -> 51 (details in CHANGELOG.md). In After Effects, Premiere Pro and Media Encoder the same
+encoders sit behind the **Use GPU** option (off by default; Hap R uses the GPU only at Quality Fast).
+GPU encoding is tested on Windows only; on a Mac, encoding uses the CPU.
 
 **Progress for other programs** — `-progress pipe:1` (stdout), `pipe:2` or a file path writes the
 same key=value blocks as `ffmpeg -progress`, plus `total_frames` and `percent` when known:

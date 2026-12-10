@@ -40,6 +40,10 @@ if(MINGW)
     # Windows cross-build (scripts/build-win-cross.sh): Windows.h/ShlObj.h spelled as on Windows,
     # StackWalker stand-in
     include_directories(BEFORE SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/cmake/mingw)
+    # 1.3.1: the Adobe plugins too - the Adobe SDK headers (SPConfig.h) look for _WINDOWS
+    add_compile_definitions(_WINDOWS)
+    # one self-contained plugin / exe: no libstdc++ / libgcc / winpthread DLLs next to it
+    add_link_options(-static -static-libgcc -static-libstdc++)
 endif()
 if(MSVC)
     # add_compile_options(/arch:AVX2)

@@ -3,10 +3,10 @@ cmake_minimum_required(VERSION 3.12.0 FATAL_ERROR)
 set(CPACK_PACKAGE_NAME "PixelPressHAP")
 set(CPACK_PACKAGE_VENDOR "Pixel Mosaic")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "PixelPress HAP - Hap / Hap Alpha / Hap Q / Hap R export plugin for Adobe After Effects, Premiere Pro and Media Encoder")
-set(CPACK_PACKAGE_VERSION "1.2.3")
+set(CPACK_PACKAGE_VERSION "1.7.0")
 set(CPACK_PACKAGE_VERSION_MAJOR "1")
-set(CPACK_PACKAGE_VERSION_MINOR "1")
-set(CPACK_PACKAGE_VERSION_PATCH "9")
+set(CPACK_PACKAGE_VERSION_MINOR "5")
+set(CPACK_PACKAGE_VERSION_PATCH "0")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "PixelPressHAP")
 # Installer file names always carry the version, e.g. PixelPressHAP-1.1.8-macOS-AppleSilicon.pkg /
 # PixelPressHAP-1.1.8-Windows-x64.exe, so it's obvious which one is being installed.
@@ -58,16 +58,41 @@ if (WIN32)
         message(WARNING "No ffmpeg.exe / ffprobe.exe in ${PP_FFMPEG_WIN_DIR}: the installer will not include them "
                         "(run scripts/build-ffmpeg-win-exe.sh, or set PP_FFMPEG_WIN_DIR)")
     endif ()
+    # 1.6.0: ppdecode.dll (scripts/build-ppdecode.sh win): pphap decodes in its own process with it,
+    # instead of reading frames from ffmpeg.exe through a pipe. Without it pphap still works (pipe).
+    set(PP_PPDECODE_WIN_DIR "${CMAKE_CURRENT_LIST_DIR}/../dist/ppdecode-win" CACHE PATH
+        "folder with ppdecode.dll (in-process decoding for pphap)")
+    if (EXISTS "${PP_PPDECODE_WIN_DIR}/ppdecode.dll")
+        # 1.7.0: pphap needs ppdecode's API 2 (pp_decode_run2); an older ppdecode.dll would quietly send it
+        # back to the ffmpeg.exe pipe, so a build with one stops here (rebuild: scripts/build-ppdecode.sh win)
+        file(STRINGS "${PP_PPDECODE_WIN_DIR}/ppdecode.dll" _ppdecApi2 REGEX "pp_decode_run2" LIMIT_COUNT 1)
+        if (NOT _ppdecApi2)
+            message(FATAL_ERROR "${PP_PPDECODE_WIN_DIR}/ppdecode.dll is older than pphap 1.7.0 needs (no "
+                                "pp_decode_run2): rebuild it with scripts/build-ppdecode.sh win")
+        endif ()
+        install(FILES "${PP_PPDECODE_WIN_DIR}/ppdecode.dll" DESTINATION . COMPONENT tools)
+        install(FILES "${PP_PPDECODE_WIN_DIR}/build-info.txt"
+                DESTINATION . RENAME "ppdecode-build-info.txt" COMPONENT tools)
+    else ()
+        message(WARNING "No ppdecode.dll in ${PP_PPDECODE_WIN_DIR}: pphap will read frames from ffmpeg.exe "
+                        "through a pipe, as before 1.6.0 (run scripts/build-ppdecode.sh win)")
+    endif ()
     # 1.1.8: pphap.exe needs the Visual C++ runtime (vcruntime140 / msvcp140). Windows doesn't always
     # have it (it usually arrives with Adobe apps), so its DLLs go next to pphap.exe (Microsoft's
     # "app-local" deployment) - pphap then runs on a clean machine with nothing else installed.
     # The Universal CRT is part of Windows 10/11, so it isn't copied.
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT tools)
-    set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
-    include(InstallRequiredSystemLibraries)
-    if (NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
-        message(WARNING "Visual C++ runtime DLLs not found: pphap.exe will need the VC++ redistributable")
+    if (MINGW)
+        # 1.3.1 MinGW cross-build (scripts/build-win-cross.sh --installer): everything is linked
+        # statically, nothing to copy; strip the debug info out of the plugins and pphap.exe
+        set(CPACK_STRIP_FILES ON)
+    else ()
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT tools)
+        set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+        include(InstallRequiredSystemLibraries)
+        if (NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+            message(WARNING "Visual C++ runtime DLLs not found: pphap.exe will need the VC++ redistributable")
+        endif ()
     endif ()
     set(Foundation_CUSTOM_INSTALLER_COMPONENTS tools)
     set(CPACK_NSIS_tools_INSTALL_DIRECTORY "$PROGRAMFILES64\\\\PixelPress")
@@ -86,6 +111,8 @@ if (WIN32)
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\ffmpeg.exe'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\ffprobe.exe'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\ffmpeg-build-info.txt'
+  Delete '$PROGRAMFILES64\\\\PixelPress\\\\ppdecode.dll'
+  Delete '$PROGRAMFILES64\\\\PixelPress\\\\ppdecode-build-info.txt'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\PixelPressHAP-Licenses.txt'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\vcruntime140*.dll'
   Delete '$PROGRAMFILES64\\\\PixelPress\\\\msvcp140*.dll'

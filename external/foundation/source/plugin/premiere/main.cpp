@@ -145,14 +145,20 @@ DllExport PREMPLUGENTRY xSDKExport(csSDK_int32 selector, exportStdParms* stdParm
 {
     prMALError result = exportReturn_Unsupported;
 
-#ifdef WIN32
+#if defined(_MSC_VER)
     __try {
+#elif defined(WIN32)
+    try {           // MinGW build (no SEH keywords): C++ exceptions only
 #endif
         result = wrapped_xSDKExport(selector, stdParmsP, param1, param2);
-#ifdef WIN32
+#if defined(_MSC_VER)
     }
     __except (ExpFilter(GetExceptionInformation(), GetExceptionCode()))
     {
+        return malUnknownError;
+    }
+#elif defined(WIN32)
+    } catch (...) {
         return malUnknownError;
     }
 #endif
@@ -490,7 +496,7 @@ static prMALError wrapped_c_onFrameComplete(
         // !!! we know we're getting this format because we asked for it, but
         // !!! would probably be better to ask inRenderedFrame what it is
         const auto& codec = *CodecRegistry::codec();
-        ChannelFormat channelFormat(codec.details().isHighBitDepth ? ChannelFormat_U16_32k : ChannelFormat_U8); // requested frames in keeping with the codec's high bit depth
+        ChannelFormat channelFormat((codec.details().isHighBitDepth || settings->deepFrames) ? ChannelFormat_U16_32k : ChannelFormat_U8); // requested frames in keeping with the codec's high bit depth
         FrameFormat format(channelFormat | FrameOrigin_BottomLeft | ChannelLayout_BGRA);
 
         for (auto iFrame = inFrameNumber; iFrame < inFrameNumber + inFrameRepeatCount; ++iFrame)
@@ -519,15 +525,24 @@ static prMALError c_onFrameComplete(
     PPixHand inRenderedFrame,
     void* inCallbackData)
 {
-#ifdef WIN32
+#if defined(_MSC_VER)
     __try
+    {
+#elif defined(WIN32)
+    try
     {
 #endif
         return wrapped_c_onFrameComplete(inWhichPass, inFrameNumber, inFrameRepeatCount, inRenderedFrame, inCallbackData);
 
-#ifdef WIN32
+#if defined(_MSC_VER)
     }
     __except (ExpFilter(GetExceptionInformation(), GetExceptionCode()))
+    {
+        return malUnknownError;
+    }
+#elif defined(WIN32)
+    }
+    catch (...)
     {
         return malUnknownError;
     }
@@ -596,7 +611,7 @@ void exportLoop(exDoExportRec* exportInfoP, prMALError& error)
 
     renderParams.inRenderParamsSize = sizeof(ExportLoopRenderParams);
     renderParams.inRenderParamsVersion = kPrSDKExporterUtilitySuiteVersion;
-    auto isHighBitDepth = CodecRegistry::codec()->details().isHighBitDepth;
+    auto isHighBitDepth = CodecRegistry::codec()->details().isHighBitDepth || settings->deepFrames;
     auto [alpha, videoFormat, quality] = getVideoEncoderSettings(settings->exportParamSuite, exID);
     renderParams.inFinalPixelFormat = 
         (alpha==withAlpha) ? (isHighBitDepth
@@ -652,6 +667,19 @@ static void renderAndWriteAllVideo(exDoExportRec* exportInfoP, prMALError& error
     }
     HapChunkCounts chunkCounts{ static_cast<unsigned int>(chunkCount), static_cast<unsigned int>(chunkCount) };
 
+    // 1.3.0: anti-banding noise; with it on, Premiere renders 16-bit frames so the noise also
+    // dithers the step down to 8 bits
+    const float noise = getNoiseSetting(settings->exportParamSuite, exID);
+    {   // 1.7.0: GPU encoding
+        const bool gpuOn = getGpuSetting(settings->exportParamSuite, exID);
+        ppConfigurePluginGpu(gpuOn);
+        if (gpuOn)
+            settings->logMessage("GPU encoding on");
+    }
+    settings->deepFrames = noise > 0.f;
+    if (noise > 0.f)
+        settings->logMessage("anti-banding noise: " + std::to_string(noise) + "%");
+
     settings->timeSuite->GetTicksPerSecond(&ticksPerSecond);
 
     Rational unsnappedFrameRate{ticksPerSecond, ticksPerFrame.value.timeValue};
@@ -691,7 +719,8 @@ static void renderAndWriteAllVideo(exDoExportRec* exportInfoP, prMALError& error
             exportInfoP->reserveMetaDataSpace,
             movieFile,
             audio,
-            true  // writeMoovTagEarly
+            true,  // writeMoovTagEarly
+            noise
         );
 
         if (audio)
@@ -729,7 +758,8 @@ static void renderAndWriteAllVideo(exDoExportRec* exportInfoP, prMALError& error
                 exportInfoP->reserveMetaDataSpace,
                 movieFile,
                 audio,
-                false   // writeMoovTagEarly
+                false,   // writeMoovTagEarly
+                noise
             );
 
             if (audio)

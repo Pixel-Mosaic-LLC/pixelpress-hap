@@ -1,8 +1,19 @@
 // rgbcx.cpp - see license at end of rgbcx.h
 #include "rgbcx.h"
+// PixelPress HAP 1.3.2: encode_bc4_hq scores its candidate endpoint pairs on the SIMD units
+// (SSE2 on x64, NEON on Apple Silicon). Same integer maths and the same "first smallest palette
+// entry wins" rule as the scalar loop, so the output is byte-identical; only faster.
+#if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define RGBCX_PP_NEON 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define RGBCX_PP_SSE2 1
+#endif
 #include <string.h>
 #include <math.h>
 #include <vector>
+#include <mutex>
 
 namespace rgbcx
 {
@@ -949,8 +960,100 @@ namespace rgbcx
 		}
 	}
 
+#if RGBCX_PP_SSE2
+	// PixelPress HAP 1.3.4: SSE2 versions of the BC1 selector searches (Hap, Hap Alpha). Same integer
+	// and float operations, same tie rules, so the same selectors; they return the full block error
+	// where the scalar loops stop early at cur_err - every caller only asks "is it below cur_err?".
+	struct pp_bc1_px
+	{
+		__m128i r[2], g[2], b[2];   // 16-bit lanes, pixels 0-7 and 8-15
+	};
+	static inline pp_bc1_px pp_bc1_load(const color32* p)
+	{
+		const __m128i zero = _mm_setzero_si128(), lo8 = _mm_set1_epi32(0xFF);
+		pp_bc1_px o;
+		for (int h = 0; h < 2; h++)
+		{
+			const __m128i a = _mm_loadu_si128((const __m128i*)(p + h * 8)), b = _mm_loadu_si128((const __m128i*)(p + h * 8 + 4));
+			const __m128i ra = _mm_and_si128(a, lo8), rb = _mm_and_si128(b, lo8);
+			const __m128i ga = _mm_and_si128(_mm_srli_epi32(a, 8), lo8), gb = _mm_and_si128(_mm_srli_epi32(b, 8), lo8);
+			const __m128i ba = _mm_and_si128(_mm_srli_epi32(a, 16), lo8), bb = _mm_and_si128(_mm_srli_epi32(b, 16), lo8);
+			o.r[h] = _mm_packs_epi32(ra, rb); o.g[h] = _mm_packs_epi32(ga, gb); o.b[h] = _mm_packs_epi32(ba, bb);
+		}
+		(void)zero;
+		return o;
+	}
+	// squared distance of each pixel to colour (cr, cg, cb): 4 x 32-bit lanes per quarter q (pixels 4q..4q+3)
+	static inline void pp_bc1_err(const pp_bc1_px& x, int cr, int cg, int cb, __m128i e[4])
+	{
+		const __m128i zero = _mm_setzero_si128();
+		const __m128i vr = _mm_set1_epi16((short)cr), vg = _mm_set1_epi16((short)cg), vb = _mm_set1_epi16((short)cb);
+		for (int h = 0; h < 2; h++)
+		{
+			const __m128i dr = _mm_sub_epi16(x.r[h], vr), dg = _mm_sub_epi16(x.g[h], vg), db = _mm_sub_epi16(x.b[h], vb);
+			const __m128i rg0 = _mm_unpacklo_epi16(dr, dg), rg1 = _mm_unpackhi_epi16(dr, dg);
+			const __m128i b0 = _mm_unpacklo_epi16(db, zero), b1 = _mm_unpackhi_epi16(db, zero);
+			e[h * 2 + 0] = _mm_add_epi32(_mm_madd_epi16(rg0, rg0), _mm_madd_epi16(b0, b0));
+			e[h * 2 + 1] = _mm_add_epi32(_mm_madd_epi16(rg1, rg1), _mm_madd_epi16(b1, b1));
+		}
+	}
+	static inline __m128i pp_sel(__m128i m, __m128i a, __m128i b) { return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)); }
+	static inline uint32_t pp_hsum(__m128i v)
+	{
+		alignas(16) uint32_t t[4];
+		_mm_store_si128((__m128i*)t, v);
+		return t[0] + t[1] + t[2] + t[3];
+	}
+	static inline void pp_store_sels(uint8_t sels[16], const __m128i s[4])
+	{
+		const __m128i a = _mm_packs_epi32(s[0], s[1]), b = _mm_packs_epi32(s[2], s[3]);
+		_mm_storeu_si128((__m128i*)sels, _mm_packus_epi16(a, b));
+	}
+#endif
+
 	static inline uint32_t bc1_find_sels4_fasterr(const color32* pSrc_pixels, uint32_t lr, uint32_t lg, uint32_t lb, uint32_t hr, uint32_t hg, uint32_t hb, uint8_t sels[16], uint32_t cur_err)
 	{
+#if RGBCX_PP_SSE2
+		{
+			uint32_t pr[4], pg[4], pb[4];
+			bc1_get_block_colors4(pr, pg, pb, lr, lg, lb, hr, hg, hb);
+			int ar = pr[3] - pr[0], ag = pg[3] - pg[0], ab = pb[3] - pb[0];
+			int dots[4];
+			for (uint32_t i = 0; i < 4; i++) dots[i] = (int)pr[i] * ar + (int)pg[i] * ag + (int)pb[i] * ab;
+			const int t0 = dots[0] + dots[1], t1 = dots[1] + dots[2], t2 = dots[2] + dots[3];
+			ar *= 2; ag *= 2; ab *= 2;
+			const pp_bc1_px x = pp_bc1_load(pSrc_pixels);
+			__m128i E[4][4];
+			for (int k = 0; k < 4; k++) pp_bc1_err(x, pr[k], pg[k], pb[k], E[k]);
+			const __m128i zero = _mm_setzero_si128(), three = _mm_set1_epi32(3);
+			const __m128i arg = _mm_set1_epi32((int)((uint32_t)(uint16_t)(short)ar | ((uint32_t)(uint16_t)(short)ag << 16)));
+			const __m128i ab0 = _mm_set1_epi32((int)(uint32_t)(uint16_t)(short)ab);
+			const __m128i vt0 = _mm_set1_epi32(t0), vt1 = _mm_set1_epi32(t1), vt2 = _mm_set1_epi32(t2);
+			__m128i total = zero, S[4];
+			for (int h = 0; h < 2; h++)
+			{
+				const __m128i rg[2] = { _mm_unpacklo_epi16(x.r[h], x.g[h]), _mm_unpackhi_epi16(x.r[h], x.g[h]) };
+				const __m128i b2[2] = { _mm_unpacklo_epi16(x.b[h], zero), _mm_unpackhi_epi16(x.b[h], zero) };
+				for (int k = 0; k < 2; k++)
+				{
+					const int q = h * 2 + k;
+					const __m128i d = _mm_add_epi32(_mm_madd_epi16(rg[k], arg), _mm_madd_epi16(b2[k], ab0));
+					// count = (d <= t0) + (d < t1) + (d < t2); sel = 3 - count   (compare masks are -1)
+					const __m128i le0 = _mm_xor_si128(_mm_cmpgt_epi32(d, vt0), _mm_set1_epi32(-1));
+					const __m128i cnt = _mm_sub_epi32(_mm_sub_epi32(_mm_sub_epi32(zero, le0), _mm_cmplt_epi32(d, vt1)), _mm_cmplt_epi32(d, vt2));
+					const __m128i sel = _mm_sub_epi32(three, cnt);
+					S[q] = sel;
+					const __m128i e = pp_sel(_mm_cmpeq_epi32(sel, zero), E[0][q], pp_sel(_mm_cmpeq_epi32(sel, _mm_set1_epi32(1)), E[1][q],
+					                  pp_sel(_mm_cmpeq_epi32(sel, _mm_set1_epi32(2)), E[2][q], E[3][q])));
+					total = _mm_add_epi32(total, e);
+				}
+			}
+			pp_store_sels(sels, S);
+			(void)cur_err;
+			return pp_hsum(total);
+		}
+#endif
+
 		uint32_t block_r[4], block_g[4], block_b[4];
 		bc1_get_block_colors4(block_r, block_g, block_b, lr, lg, lb, hr, hg, hb);
 
@@ -999,6 +1102,51 @@ namespace rgbcx
 
 	static inline uint32_t bc1_find_sels4_check2_err(const color32* pSrc_pixels, uint32_t lr, uint32_t lg, uint32_t lb, uint32_t hr, uint32_t hg, uint32_t hb, uint8_t sels[16], uint32_t cur_err)
 	{
+#if RGBCX_PP_SSE2
+		{
+			uint32_t pr[4], pg[4], pb[4];
+			bc1_get_block_colors4(pr, pg, pb, lr, lg, lb, hr, hg, hb);
+			const int dr = pr[3] - pr[0], dg = pg[3] - pg[0], db = pb[3] - pb[0];
+			const float f = 4.0f / (float)(squarei(dr) + squarei(dg) + squarei(db) + .00000125f);
+			const pp_bc1_px x = pp_bc1_load(pSrc_pixels);
+			__m128i E[4][4];
+			for (int k = 0; k < 4; k++) pp_bc1_err(x, pr[k], pg[k], pb[k], E[k]);
+			const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(1), two = _mm_set1_epi32(2), three = _mm_set1_epi32(3);
+			const __m128i vr0 = _mm_set1_epi16((short)pr[0]), vg0 = _mm_set1_epi16((short)pg[0]), vb0 = _mm_set1_epi16((short)pb[0]);
+			const __m128i drg = _mm_set1_epi32((int)((uint32_t)(uint16_t)(short)dr | ((uint32_t)(uint16_t)(short)dg << 16)));
+			const __m128i db0 = _mm_set1_epi32((int)(uint32_t)(uint16_t)(short)db);
+			const __m128 vf = _mm_set1_ps(f), half = _mm_set1_ps(.5f);
+			__m128i total = zero, S[4];
+			for (int h = 0; h < 2; h++)
+			{
+				const __m128i rr = _mm_sub_epi16(x.r[h], vr0), gg = _mm_sub_epi16(x.g[h], vg0), bb = _mm_sub_epi16(x.b[h], vb0);
+				const __m128i rg[2] = { _mm_unpacklo_epi16(rr, gg), _mm_unpackhi_epi16(rr, gg) };
+				const __m128i b2[2] = { _mm_unpacklo_epi16(bb, zero), _mm_unpackhi_epi16(bb, zero) };
+				for (int k = 0; k < 2; k++)
+				{
+					const int q = h * 2 + k;
+					const __m128i dot = _mm_add_epi32(_mm_madd_epi16(rg[k], drg), _mm_madd_epi16(b2[k], db0));
+					__m128i sel = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(dot), vf), half));
+					sel = pp_sel(_mm_cmplt_epi32(sel, one), one, sel);
+					sel = pp_sel(_mm_cmpgt_epi32(sel, three), three, sel);
+					const __m128i is1 = _mm_cmpeq_epi32(sel, one), is2 = _mm_cmpeq_epi32(sel, two);
+					const __m128i err0 = pp_sel(is1, E[0][q], pp_sel(is2, E[1][q], E[2][q]));
+					const __m128i err1 = pp_sel(is1, E[1][q], pp_sel(is2, E[2][q], E[3][q]));
+					const __m128i eq = _mm_cmpeq_epi32(err0, err1), lt = _mm_cmplt_epi32(err0, err1);
+					// equal: sel, except sel-1 == 0 -> 0; err0 < err1: sel-1; else sel
+					const __m128i selm1 = _mm_sub_epi32(sel, one);
+					__m128i best = pp_sel(_mm_and_si128(eq, is1), zero, sel);
+					best = pp_sel(_mm_andnot_si128(eq, lt), selm1, best);
+					S[q] = best;
+					total = _mm_add_epi32(total, pp_sel(_mm_andnot_si128(eq, lt), err0, err1));
+				}
+			}
+			pp_store_sels(sels, S);
+			(void)cur_err;
+			return pp_hsum(total);
+		}
+#endif
+
 		uint32_t block_r[4], block_g[4], block_b[4];
 		bc1_get_block_colors4(block_r, block_g, block_b, lr, lg, lb, hr, hg, hb);
 
@@ -1046,6 +1194,37 @@ namespace rgbcx
 
 	static inline uint32_t bc1_find_sels4_fullerr(const color32* pSrc_pixels, uint32_t lr, uint32_t lg, uint32_t lb, uint32_t hr, uint32_t hg, uint32_t hb, uint8_t sels[16], uint32_t cur_err)
 	{
+#if RGBCX_PP_SSE2
+		{
+			uint32_t pr[4], pg[4], pb[4];
+			bc1_get_block_colors4(pr, pg, pb, lr, lg, lb, hr, hg, hb);
+			const pp_bc1_px x = pp_bc1_load(pSrc_pixels);
+			__m128i E[4][4];
+			for (int k = 0; k < 4; k++) pp_bc1_err(x, pr[k], pg[k], pb[k], E[k]);
+			const __m128i zero = _mm_setzero_si128();
+			__m128i total = zero, S[4];
+			for (int q = 0; q < 4; q++)
+			{
+				__m128i best = E[0][q], bs = zero;
+				for (int j = 1; j < 4; j++)
+				{
+					// the scalar loop stops once best_err is 0; j == 3 also wins ties
+					const __m128i active = _mm_xor_si128(_mm_cmpeq_epi32(best, zero), _mm_set1_epi32(-1));
+					__m128i take = _mm_cmplt_epi32(E[j][q], best);
+					if (j == 3) take = _mm_or_si128(take, _mm_cmpeq_epi32(E[j][q], best));
+					take = _mm_and_si128(take, active);
+					best = pp_sel(take, E[j][q], best);
+					bs = pp_sel(take, _mm_set1_epi32(j), bs);
+				}
+				S[q] = bs;
+				total = _mm_add_epi32(total, best);
+			}
+			pp_store_sels(sels, S);
+			(void)cur_err;
+			return pp_hsum(total);
+		}
+#endif
+
 		uint32_t block_r[4], block_g[4], block_b[4];
 		bc1_get_block_colors4(block_r, block_g, block_b, lr, lg, lb, hr, hg, hb);
 
@@ -1119,6 +1298,35 @@ namespace rgbcx
 
 	static inline uint32_t bc1_find_sels3_fullerr(bool use_black, const color32* pSrc_pixels, uint32_t lr, uint32_t lg, uint32_t lb, uint32_t hr, uint32_t hg, uint32_t hb, uint8_t sels[16], uint32_t cur_err, const uint8_t* pForce_selectors)
 	{
+#if RGBCX_PP_SSE2
+		if (!pForce_selectors)
+		{
+			uint32_t pr[4], pg[4], pb[4];
+			bc1_get_block_colors3(pr, pg, pb, lr, lg, lb, hr, hg, hb);
+			const pp_bc1_px x = pp_bc1_load(pSrc_pixels);
+			__m128i E[4][4];
+			for (int k = 0; k < 3; k++) pp_bc1_err(x, pr[k], pg[k], pb[k], E[k]);
+			pp_bc1_err(x, 0, 0, 0, E[3]);   // the black texel
+			const __m128i zero = _mm_setzero_si128();
+			__m128i total = zero, S[4];
+			for (int q = 0; q < 4; q++)
+			{
+				__m128i best = E[0][q], bs = zero;
+				for (int j = 1; j < (use_black ? 4 : 3); j++)
+				{
+					const __m128i take = _mm_cmplt_epi32(E[j][q], best);
+					best = pp_sel(take, E[j][q], best);
+					bs = pp_sel(take, _mm_set1_epi32(j), bs);
+				}
+				S[q] = bs;
+				total = _mm_add_epi32(total, best);
+			}
+			pp_store_sels(sels, S);
+			(void)cur_err;
+			return pp_hsum(total);
+		}
+#endif
+
 		uint32_t block_r[4], block_g[4], block_b[4];
 		bc1_get_block_colors3(block_r, block_g, block_b, lr, lg, lb, hr, hg, hb);
 
@@ -2727,6 +2935,72 @@ namespace rgbcx
 		pDst_bytes[7] = (uint8_t)(f >> 40U);
 	}
 
+	// PixelPress: total error of the 16 pixels against an 8-entry palette, each pixel taking the
+	// first palette entry with the smallest squared difference; selectors into sels.
+	static inline uint32_t pp_bc4_trial(const uint8_t* block_vals, const uint8_t* px16, uint8_t* sels)
+	{
+#if RGBCX_PP_SSE2
+		const __m128i zero = _mm_setzero_si128(), bias = _mm_set1_epi16((short)0x8000);
+		const __m128i p = _mm_loadu_si128((const __m128i*)px16);
+		const __m128i plo = _mm_unpacklo_epi8(p, zero), phi = _mm_unpackhi_epi8(p, zero);
+		__m128i blo = zero, bhi = zero, ilo = zero, ihi = zero;
+		for (int j = 0; j < 8; j++)
+		{
+			const __m128i v = _mm_set1_epi16((short)block_vals[j]);
+			__m128i dlo = _mm_sub_epi16(plo, v), dhi = _mm_sub_epi16(phi, v);
+			dlo = _mm_mullo_epi16(dlo, dlo); dhi = _mm_mullo_epi16(dhi, dhi);   // <= 65025: exact in 16 bits
+			if (j == 0) { blo = dlo; bhi = dhi; continue; }
+			// unsigned "<" on 16-bit lanes via a signed compare of the bias-flipped values
+			const __m128i ltlo = _mm_cmplt_epi16(_mm_xor_si128(dlo, bias), _mm_xor_si128(blo, bias));
+			const __m128i lthi = _mm_cmplt_epi16(_mm_xor_si128(dhi, bias), _mm_xor_si128(bhi, bias));
+			const __m128i jv = _mm_set1_epi16((short)j);
+			blo = _mm_or_si128(_mm_and_si128(ltlo, dlo), _mm_andnot_si128(ltlo, blo));
+			bhi = _mm_or_si128(_mm_and_si128(lthi, dhi), _mm_andnot_si128(lthi, bhi));
+			ilo = _mm_or_si128(_mm_and_si128(ltlo, jv), _mm_andnot_si128(ltlo, ilo));
+			ihi = _mm_or_si128(_mm_and_si128(lthi, jv), _mm_andnot_si128(lthi, ihi));
+		}
+		_mm_storeu_si128((__m128i*)sels, _mm_packus_epi16(ilo, ihi));
+		// sum the 16 unsigned 16-bit errors in 32 bits
+		const __m128i s32 = _mm_add_epi32(_mm_add_epi32(_mm_unpacklo_epi16(blo, zero), _mm_unpackhi_epi16(blo, zero)),
+		                                  _mm_add_epi32(_mm_unpacklo_epi16(bhi, zero), _mm_unpackhi_epi16(bhi, zero)));
+		alignas(16) uint32_t t[4];
+		_mm_store_si128((__m128i*)t, s32);
+		return t[0] + t[1] + t[2] + t[3];
+#elif RGBCX_PP_NEON
+		const uint8x16_t p = vld1q_u8(px16);
+		const uint16x8_t plo = vmovl_u8(vget_low_u8(p)), phi = vmovl_u8(vget_high_u8(p));
+		uint16x8_t blo = vdupq_n_u16(0), bhi = vdupq_n_u16(0), ilo = vdupq_n_u16(0), ihi = vdupq_n_u16(0);
+		for (int j = 0; j < 8; j++)
+		{
+			const uint16x8_t v = vdupq_n_u16(block_vals[j]);
+			uint16x8_t dlo = vabdq_u16(plo, v), dhi = vabdq_u16(phi, v);
+			dlo = vmulq_u16(dlo, dlo); dhi = vmulq_u16(dhi, dhi);
+			if (j == 0) { blo = dlo; bhi = dhi; continue; }
+			const uint16x8_t ltlo = vcltq_u16(dlo, blo), lthi = vcltq_u16(dhi, bhi);
+			const uint16x8_t jv = vdupq_n_u16((uint16_t)j);
+			blo = vbslq_u16(ltlo, dlo, blo); bhi = vbslq_u16(lthi, dhi, bhi);
+			ilo = vbslq_u16(ltlo, jv, ilo); ihi = vbslq_u16(lthi, jv, ihi);
+		}
+		vst1q_u8(sels, vcombine_u8(vmovn_u16(ilo), vmovn_u16(ihi)));
+		const uint32x4_t s32 = vaddq_u32(vpaddlq_u16(blo), vpaddlq_u16(bhi));
+		return vgetq_lane_u32(s32, 0) + vgetq_lane_u32(s32, 1) + vgetq_lane_u32(s32, 2) + vgetq_lane_u32(s32, 3);
+#else
+		uint32_t total = 0;
+		for (uint32_t i = 0; i < 16; i++)
+		{
+			uint32_t best_index_err = UINT32_MAX, best_index = 0;
+			for (uint32_t j = 0; j < 8; j++)
+			{
+				const uint32_t err = squarei(block_vals[j] - px16[i]);
+				if (err < best_index_err) { best_index_err = err; best_index = j; }
+			}
+			total += best_index_err;
+			sels[i] = (uint8_t)best_index;
+		}
+		return total;
+#endif
+	}
+
 	uint32_t encode_bc4_hq(void* pDst, const uint8_t* pPixels, uint32_t stride, uint32_t search_rad, uint32_t mode_flag, const uint8_t* pForce_selectors)
 	{
 		assert(mode_flag);
@@ -2792,6 +3066,10 @@ namespace rgbcx
 			return 0;
 		}
 
+		uint8_t px16[16];
+		for (uint32_t i = 0; i < 16; i++)
+			px16[i] = pPixels[i * stride];
+
 		uint32_t best_err = UINT32_MAX;
 		for (uint32_t mode = 0; mode < 2; mode++)
 		{
@@ -2832,28 +3110,9 @@ namespace rgbcx
 					}
 					else
 					{
-						for (uint32_t i = 0; i < 16; i++)
-						{
-							uint32_t best_index_err = UINT32_MAX;
-							uint32_t best_index = 0;
-							for (uint32_t j = 0; j < 8; j++)
-							{
-								uint32_t err = squarei(block_vals[j] - pPixels[i * stride]);
-								if (err < best_index_err)
-								{
-									best_index_err = err;
-									best_index = j;
-									if (!err)
-										break;
-								}
-							}
-
-							trial_err += best_index_err;
-							if (trial_err >= best_err)
-								break;
-
-							trial_sels[i] = (uint8_t)best_index;
-						} // i
+						// PixelPress: all 16 pixels at once (see pp_bc4_trial). A trial is kept only
+						// when its full error beats best_err, exactly as with the scalar early-out.
+						trial_err = pp_bc4_trial(block_vals, px16, trial_sels);
 					}
 
 					if (trial_err < best_err)
@@ -3077,6 +3336,49 @@ namespace rgbcx
 		unpack_bc4((const uint8_t*)pBlock_bits + sizeof(bc4_block), (uint8_t*)pPixels + chan1, stride);
 	}
 		
+	// PixelPress HAP 1.7.0: the tables and float constants the BC1 encoder uses, for the GPU port
+	// (codec/shaders/bc1_encode.comp; layout documented there). Call after init().
+	void pp_export_bc1_tables(std::vector<uint32_t>& out)
+	{
+		assert(g_initialized);
+		out.clear();
+		auto f2u = [](float f) { uint32_t u; memcpy(&u, &f, 4); return u; };
+		const bc1_match_entry* m[4] = { g_bc1_match5_equals_1, g_bc1_match6_equals_1, g_bc1_match5_half, g_bc1_match6_half };
+		for (int t = 0; t < 4; t++)
+			for (int i = 0; i < 256; i++)
+				out.push_back(m[t][i].m_hi | (m[t][i].m_lo << 8) | (m[t][i].m_e << 16));
+		for (int i = 0; i < 4096; i++) out.push_back(g_total_ordering4_hash[i]);
+		for (int i = 0; i < 256; i++) out.push_back(g_total_ordering3_hash[i]);
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS4; i++)
+			out.push_back(g_unique_total_orders4[i][0] | (g_unique_total_orders4[i][1] << 8) | (g_unique_total_orders4[i][2] << 16) | ((uint32_t)g_unique_total_orders4[i][3] << 24));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS3; i++)
+			out.push_back(g_unique_total_orders3[i][0] | (g_unique_total_orders3[i][1] << 8) | (g_unique_total_orders3[i][2] << 16));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS4; i++)
+			for (uint32_t q = 0; q < 128; q += 2)
+			{
+				const uint32_t a = q < MAX_TOTAL_ORDERINGS4 ? g_best_total_orderings4[i][q] : 0, b = q + 1 < MAX_TOTAL_ORDERINGS4 ? g_best_total_orderings4[i][q + 1] : 0;
+				out.push_back(a | (b << 16));
+			}
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS3; i++)
+			for (uint32_t q = 0; q < 32; q += 4)
+				out.push_back(g_best_total_orderings3[i][q] | (g_best_total_orderings3[i][q + 1] << 8) | (g_best_total_orderings3[i][q + 2] << 16) | ((uint32_t)g_best_total_orderings3[i][q + 3] << 24));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS4; i++)
+			for (int k = 0; k < 3; k++) out.push_back(f2u(g_selector_factors4[i][k]));
+		for (uint32_t i = 0; i < NUM_UNIQUE_TOTAL_ORDERINGS3; i++)
+			for (int k = 0; k < 3; k++) out.push_back(f2u(g_selector_factors3[i][k]));
+		for (int i = 0; i < 32; i++) out.push_back(f2u(g_midpoint5[i]));
+		for (int i = 0; i < 64; i++) out.push_back(f2u(g_midpoint6[i]));
+		// the constants as the compiler made them for the CPU code above
+		const float c[7] = { 1.0f / 255.0f, 3.0f / 255.0f, 2.0f / 255.0f, 8.0f / 255.0f, .00000125f, 1.0f / 16.0f, 15.0f / 16.0f };
+		for (float v : c) out.push_back(f2u(v));
+	}
+	uint32_t pp_bc1_max_total_orderings4() { return MAX_TOTAL_ORDERINGS4; }
+	void pp_init_once()
+	{
+		static std::once_flag once;
+		std::call_once(once, []() { init(bc1_approx_mode::cBC1Ideal); });
+	}
+
 } // namespace rgbcx
 
 

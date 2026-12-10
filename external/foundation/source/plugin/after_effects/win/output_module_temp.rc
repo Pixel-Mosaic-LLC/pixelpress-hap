@@ -1,3 +1,6 @@
+#ifdef __GNUC__
+#include "rc_strings.h"   // MinGW windres: the PiPL name from a header, not the command line
+#endif
 
 
 

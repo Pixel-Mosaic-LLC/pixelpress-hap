@@ -46,6 +46,12 @@ grep -q "CodeMacARM64" "$ADOBE/AfterEffectsSDK/Examples/Resources/AE_General.r" 
 
 bash scripts/fetch-deps.sh
 bash scripts/build-ffmpeg-mac.sh "$ARCH"
+# 1.6.0: ppdecode (in-process decoding for pphap). Built once (~20-40 min the first time); delete
+# dist/ppdecode-mac to rebuild it. Must exist before CMake runs: the installer picks it up from there.
+if [ ! -f dist/ppdecode-mac/libppdecode.dylib ]; then
+  [ "$ARCH" = "$(uname -m)" ] || fail "ppdecode builds for this Mac's own architecture ($(uname -m)), not $ARCH"
+  bash scripts/build-ppdecode.sh mac dist/ppdecode-mac || fail "ppdecode build failed"
+fi
 
 # Intel ISPC compiler for the bc7e (Hap R) encoder
 ISPC_VER=1.25.3
@@ -106,6 +112,8 @@ done
 PPHAP_BIN=$(find "$BUILD" -maxdepth 4 -type f -name pphap -perm -u+x | head -1)
 [ -n "$PPHAP_BIN" ] || fail "pphap command-line tool was not built"
 codesign --force $TS --options runtime --sign "$ID" "$PPHAP_BIN" && echo "✓ signed pphap"
+# 1.6.0: the library pphap loads - signed the same way, or macOS won't let a hardened pphap load it
+codesign --force $TS --options runtime --sign "$ID" dist/ppdecode-mac/libppdecode.dylib && echo "✓ signed libppdecode.dylib"
 
 cd "$BUILD"
 cpack -G productbuild -C Release
@@ -115,4 +123,17 @@ if [ -n "${PPHAP_NOTARY_PROFILE:-}" ]; then
   xcrun stapler staple "$PKG"
 fi
 mkdir -p "$ROOT/dist" && cp "$PKG" "$ROOT/dist/" && cp "$ROOT/$PPHAP_BIN" "$ROOT/dist/pphap"
+cp "$ROOT/dist/ppdecode-mac/libppdecode.dylib" "$ROOT/dist/libppdecode.dylib"   # 1.6.0: for the PixelPress app (next to pphap)
+# 1.6.0: does this pphap load it? A tiny Hap file made from raw frames, then decoded by pphap
+# (needs ffprobe, which pphap uses to read the file's size and rate: Homebrew's, or skip)
+if command -v ffprobe >/dev/null; then
+  T=$(mktemp -d)
+  head -c $((64*64*4*3)) /dev/zero | "$ROOT/dist/pphap" -v error -y -nostats -f rawvideo -pix_fmt rgba -s 64x64 -r 30 -i - -c:v hap "$T/a.mov"
+  if PPHAP_PPDECODE="$ROOT/dist/libppdecode.dylib" "$ROOT/dist/pphap" -y -nostats -i "$T/a.mov" -c:v hap "$T/b.mov" 2>&1 | grep -q "decoded in-process"; then
+    echo "✓ pphap decodes in-process with libppdecode.dylib"
+  else
+    echo "! pphap did not load libppdecode.dylib (it still works, through ffmpeg) - check signing"
+  fi
+  rm -rf "$T"
+fi
 echo; echo "✓ Installer: $ROOT/dist/$PKG"

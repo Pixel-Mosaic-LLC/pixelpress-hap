@@ -479,7 +479,8 @@ std::unique_ptr<Exporter> createExporter(
     int32_t maxFrames, int32_t reserveMetadataSpace,
     const MovieFile& file,
     std::optional<AudioDef> audio,
-    bool writeMoovTagEarly
+    bool writeMoovTagEarly,
+    float noise
 )
 {
     std::unique_ptr<EncoderParametersBase> parameters = std::make_unique<EncoderParametersBase>(
@@ -489,6 +490,7 @@ std::unique_ptr<Exporter> createExporter(
         chunkCounts,
         quality
         );
+    parameters->noise = noise;
 
     UniqueEncoder encoder = CodecRegistry::codec()->createEncoder(std::move(parameters));
 

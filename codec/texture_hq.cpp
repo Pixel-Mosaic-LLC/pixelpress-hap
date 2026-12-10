@@ -6,9 +6,11 @@
 #include "hap.h"
 
 #include "rgbcx.h"
+#include "gpu_bc7.hpp"
 #include "bc7decomp.h"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -65,8 +67,7 @@ const char* textureEngineName(TextureEngine engine)
 
 static void initRgbcx()
 {
-    static std::once_flag once;
-    std::call_once(once, []() { rgbcx::init(rgbcx::bc1_approx_mode::cBC1Ideal); });
+    rgbcx::pp_init_once();   // 1.7.0: shared with the GPU encoder, which needs rgbcx's tables too
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -125,12 +126,47 @@ uint32_t bc1Level(int quality)
 
 uint32_t bc4SearchRadius(int quality) { return quality >= 2 ? 5 : (quality == 1 ? 3 : 2); }
 
+using gpubc7::gpuOnly;
+
+// an RGBA frame (rows packed) as the GPU encoder takes it
+gpubc7::Source rgbaSource(const uint8_t* rgba, int w, int h)
+{
+    gpubc7::Source s;
+    s.data = rgba; s.stride = size_t(w) * 4; s.w = w; s.h = h;
+    return s;
+}
+
+double secondsSince(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// 1.7.0: Hap and Hap Alpha on the GPU too (codec/shaders/bc1_encode.comp, the same bytes as rgbcx here),
+// handled like Hap Q (GPU only by default: see gpubc7::gpuOnly)
 class Bc1Converter : public TextureConverter {
 public:
     Bc1Converter(const FrameSize& fs, int quality) : TextureConverter(fs), level_(bc1Level(quality)) { initRgbcx(); }
     size_t size() const override { return size_t(blocksFor(frameSize().width)) * blocksFor(frameSize().height) * 8; }
 private:
     void doConvert(const uint8_t* rgba, std::vector<uint8_t>&, std::vector<uint8_t>& out) override
+    {
+        if (gpubc7::mode() != gpubc7::Mode::Off) {
+            out.resize(size());
+            if (!gpuTriedThisFrame() && gpubc7::encodeDxt(rgbaSource(rgba, frameSize().width, frameSize().height), out.data(), false, int(level_), 0, gpuOnly())) return;
+            const auto t0 = std::chrono::steady_clock::now();
+            encodeCpu(rgba, out);
+            gpubc7::noteCpuFrame(gpubc7::Work::Hap, secondsSince(t0));
+            return;
+        }
+        encodeCpu(rgba, out);
+    }
+    bool doConvertOnGpu(const gpubc7::Source& src, std::vector<uint8_t>& out) override
+    {
+        if (gpubc7::mode() == gpubc7::Mode::Off) return false;
+        out.resize(size());
+        return gpubc7::encodeDxt(src, out.data(), false, int(level_), 0, gpuOnly());
+    }
+    void encodeCpu(const uint8_t* rgba, std::vector<uint8_t>& out)
     {
         const int w = frameSize().width, h = frameSize().height;
         const uint32_t level = level_;
@@ -150,6 +186,24 @@ public:
     size_t size() const override { return size_t(blocksFor(frameSize().width)) * blocksFor(frameSize().height) * 16; }
 private:
     void doConvert(const uint8_t* rgba, std::vector<uint8_t>&, std::vector<uint8_t>& out) override
+    {
+        if (gpubc7::mode() != gpubc7::Mode::Off) {
+            out.resize(size());
+            if (!gpuTriedThisFrame() && gpubc7::encodeDxt(rgbaSource(rgba, frameSize().width, frameSize().height), out.data(), true, int(level_), int(rad_), gpuOnly())) return;
+            const auto t0 = std::chrono::steady_clock::now();
+            encodeCpu(rgba, out);
+            gpubc7::noteCpuFrame(gpubc7::Work::HapAlpha, secondsSince(t0));
+            return;
+        }
+        encodeCpu(rgba, out);
+    }
+    bool doConvertOnGpu(const gpubc7::Source& src, std::vector<uint8_t>& out) override
+    {
+        if (gpubc7::mode() == gpubc7::Mode::Off) return false;
+        out.resize(size());
+        return gpubc7::encodeDxt(src, out.data(), true, int(level_), int(rad_), gpuOnly());
+    }
+    void encodeCpu(const uint8_t* rgba, std::vector<uint8_t>& out)
     {
         const int w = frameSize().width, h = frameSize().height;
         encodeBlocks(w, h, 16, out, [&](int bx, int by, uint8_t* px, uint8_t* dst) {
@@ -418,6 +472,31 @@ public:
     size_t size() const override { return size_t(blocksFor(frameSize().width)) * blocksFor(frameSize().height) * 16; }
 private:
     void doConvert(const uint8_t* rgba, std::vector<uint8_t>& ycocg, std::vector<uint8_t>& out) override
+    {
+        const int w = frameSize().width, h = frameSize().height;
+        // 1.5.0: on the GPU when -gpu is on (the same encoder, ported); a frame goes to the CPU below
+        // whenever every GPU is busy, so both work at once (1.7.0: the GPU pads the frame itself)
+        if (gpubc7::mode() != gpubc7::Mode::Off) {
+            out.resize(size());
+            if (!gpuTriedThisFrame() && gpubc7::encodeHapQ(rgbaSource(rgba, w, h), out.data(), effort_, int(yRad_), gpuOnly())) return;
+            // 1.7.0: the GPU had no room - time this CPU frame, for the CPU / GPU split
+            const auto t0 = std::chrono::steady_clock::now();
+            convertCpu(rgba, ycocg, out);
+            gpubc7::noteCpuFrame(gpubc7::Work::HapQ, secondsSince(t0));
+            return;
+        }
+        convertCpu(rgba, ycocg, out);
+    }
+
+    // 1.7.0: straight from pphap's frame
+    bool doConvertOnGpu(const gpubc7::Source& src, std::vector<uint8_t>& out) override
+    {
+        if (gpubc7::mode() == gpubc7::Mode::Off) return false;
+        out.resize(size());
+        return gpubc7::encodeHapQ(src, out.data(), effort_, int(yRad_), gpuOnly());
+    }
+
+    void convertCpu(const uint8_t* rgba, std::vector<uint8_t>& ycocg, std::vector<uint8_t>& out)
     {
         const int w = frameSize().width, h = frameSize().height;
         const size_t rowbytes = size_t(w) * 4;

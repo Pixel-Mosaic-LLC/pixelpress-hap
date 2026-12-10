@@ -83,6 +83,17 @@ An optional specified number of chunks size may be specified to optimize for ult
 
 At present, 'auto' corresponds to choosing 1 chunk per texture; this may change in the future.
 
+#### Anti-banding noise
+Smooth gradients can show bands after Hap compression. **Anti-banding noise** adds fine grain while
+encoding, matched to After Effects' Noise effect (colour noise, clipping on) at the same percentage,
+so it replaces putting that effect on the comp and re-exporting. Pick 0% (off) to 5% from the
+dropdown; it is off (0%) by default, and 1% is usually enough where gradients band. The grain changes every frame and never
+touches the alpha channel. Render 16-bit (Premiere / Media Encoder do this automatically when noise
+is on; in After Effects use a 16 or 32 bpc comp) and the grain also dithers the step down to 8 bits.
+Noisy frames don't compress, so files get bigger (close to the uncompressed texture size). Turn it
+on only for footage that needs it. Command line: `pphap -noise 1.5` (any percentage; off by
+default).
+
 
 ## What is HAP
 

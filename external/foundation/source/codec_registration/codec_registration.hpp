@@ -127,6 +127,10 @@ struct EncoderParametersBase {
     Codec4CC codec4CC;
     HapChunkCounts chunkCounts; //!!! move this
     int quality;
+    // PixelPress 1.3.0: grain added at encode time against gradient banding, in percent of full
+    // range (each colour channel gets +-noise% uniform noise, new every frame; alpha untouched).
+    // 0 = off. Set after construction (keeps the constructor the same for every caller).
+    float noise = 0.f;
 
     EncoderParametersBase(const EncoderParametersBase&) = delete;
     EncoderParametersBase& operator=(const EncoderParametersBase&) = delete;
@@ -354,3 +358,8 @@ private:
 };
 
 #endif
+
+// PixelPress 1.7.0: GPU encoding for the Adobe plugins, set at the start of each export (implemented by the
+// codec, codec/codec.cpp). on: Hap R (Fast quality), Hap Q, Hap and Hap Alpha go to the GPU when one can take
+// them (else the CPU, as before).
+void ppConfigurePluginGpu(bool on);

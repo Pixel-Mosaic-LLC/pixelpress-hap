@@ -3,6 +3,8 @@
 #include "codec_registration.hpp"
 #import <Cocoa/Cocoa.h>
 #include <vector>
+#include <algorithm>
+#include <cmath>
 #include "FNDControlViewController.h"
 
 #if !__has_feature(objc_arc)
@@ -141,6 +143,44 @@ public:
             controller_.view = [NSStackView stackViewWithViews:@[label, field, stepper]];
         }
     };
+    /*
+     PixelPress 1.3.0: a decimal number field with a stepper (e.g. the noise percentage)
+     */
+    struct Decimal {};
+    UIValueItem(Decimal, int identifier, const std::string &title, double minimum, double maximum, double step, double current)
+    : controller_([[FNDControlViewController alloc] init])
+    {
+        controller_.controlIdentifier = identifier;
+        controller_.doubleValue = current;
+        controller_.useAuto = NO;
+
+        NSStepper *stepper = [[NSStepper alloc] init];
+        stepper.maxValue = maximum;
+        stepper.minValue = minimum;
+        stepper.increment = step;
+        [stepper bind:@"value" toObject:controller_ withKeyPath:@"doubleValue" options:nil];
+
+        NSNumberFormatter *formatter = [[NSNumberFormatter alloc] init];
+        formatter.numberStyle = NSNumberFormatterDecimalStyle;
+        formatter.minimum = @(minimum);
+        formatter.maximum = @(maximum);
+        formatter.minimumFractionDigits = 0;
+        formatter.maximumFractionDigits = 2;
+
+        NSTextField *field = [NSTextField textFieldWithString:@"00.00"];
+        field.formatter = formatter;
+        [field sizeToFit];
+        [field bind:@"value" toObject:controller_ withKeyPath:@"doubleValue" options:nil];
+        field.stringValue = [formatter stringFromNumber:@(current)];
+
+        NSTextField *label = makeLabel(title);
+        NSTextField *unit = [NSTextField labelWithString:@"% (0 = off, 1-2 typical)"];
+        controller_.view = [NSStackView stackViewWithViews:@[label, field, stepper, unit]];
+    };
+    double getDoubleValue() const
+    {
+        return controller_.doubleValue;
+    }
     int getIdentifier() const { return controller_.controlIdentifier; };
     NSView *getContainerView() const { return controller_.view; };
     int getSelectedMenuItemTag() const
@@ -184,7 +224,9 @@ private:
 enum class UIItem : int {
     SubType,
     Quality,
-    Chunks
+    Chunks,
+    Noise,
+    Gpu         // 1.7.0
 };
 
 class UIView {
@@ -250,7 +292,7 @@ private:
     std::vector<UIValueItem> items_;
 };
 
-bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, void *platformSpecific)
+bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise, int& gpu, void *platformSpecific)
 {
     bool didSave = false;
     const auto& codec = *CodecRegistry::codec();
@@ -275,6 +317,17 @@ bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, void *platfo
         {
             // Alternatively auto could be split out into its own parameter
             view.addItem(UIValueItem(static_cast<int>(UIItem::Chunks), "Chunks", 1, 64, chunkCount == 0 ? 8 : chunkCount, true, chunkCount == 0));
+        }
+
+        {   // 1.3.1: anti-banding noise, 0-5 %, default 0 % (off) since 1.3.2
+            std::vector<std::pair<int, std::string>> noiseItems = {
+                { 0, "0% (off)" }, { 1, "1%" }, { 2, "2%" }, { 3, "3%" }, { 4, "4%" }, { 5, "5%" } };
+            view.addItem(UIValueItem(static_cast<int>(UIItem::Noise), "Anti-banding noise", noiseItems,
+                                     makeTag((int)std::lround(noise))));
+        }
+        {   // 1.7.0: GPU encoding (off by default)
+            std::vector<std::pair<int, std::string>> gpuItems = { { 0, "Off" }, { 1, "On" } };
+            view.addItem(UIValueItem(static_cast<int>(UIItem::Gpu), "Use GPU", gpuItems, makeTag(gpu)));
         }
 
         // Cause UI to be aptly enabled/disabled
@@ -309,6 +362,12 @@ bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, void *platfo
             if (chunksItem) {
                 chunkCount = chunksItem->getUseAuto() ? 0 : chunksItem->getStepperValue();
             }
+            UIValueItem *noiseItem = view.getItem(static_cast<int>(UIItem::Noise));
+            if (noiseItem) {
+                noise = float(std::clamp(noiseItem->getSelectedMenuItemTag(), 0, (int)kUiNoiseMax));
+            }
+            if (UIValueItem *gpuItem = view.getItem(static_cast<int>(UIItem::Gpu)))
+                gpu = std::clamp(gpuItem->getSelectedMenuItemTag(), 0, 1);
             didSave = true;
         }
         [window close];
