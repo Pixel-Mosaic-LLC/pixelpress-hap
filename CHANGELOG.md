@@ -19,6 +19,10 @@
   55.6 / 99 / 55.6 dB; cgi_fractal detail 5.01 / 5.47 / 4.63 MB at 33.4 / 35.8 / 35.8 dB; gradient_color 4.28 /
   3.96 / 3.16 MB at 60.1 / 64.3 / 59.8 dB; bbb 6.59 / 6.44 MB (GPU before / now); graphics and noise unchanged.
   Same file every run, and the same bytes from the subgroup shader. Best (pphap -gpu_quality best) is unchanged.
+  Kit 46 (RTX 4000 Ada, 30-frame 4K clips, 1.7.0 GPU / 1.7.1 GPU / 1.7.1 CPU, MB): cgi_fractal grain 143.5 / 25.2 /
+  49.5; cgi_fractal detail 184.7 / 130.6 / 151.5 (worst frame 24.5 / 24.5 / 22.9 dB); gradient_color 118.5 / 95.8 /
+  128.7 (59.8 vs CPU 60.0 dB); graphics 20.9 / 20.9 / 21.1; bbb 199.2 / 194.3 / 197.7. GPU speed unchanged; two
+  runs identical on every clip.
 
 ## 1.7.0 — 2026-12-10 — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
