@@ -10,6 +10,15 @@
   pphap's version doesn't match the installer version, and the installer's major / minor / patch parts
   now come from the version (they had been left at 1.5.0).
 - The test player (tools/player) is no longer part of this repository.
+- **Hap R on the GPU: much smaller files on grainy flat areas.** In the GPU re-run benchmark the GPU's Hap R
+  files of cgi_fractal were 2.3x the CPU encoder's (302 vs 134 MB/s). Most of that clip is a flat colour with
+  +-1-level render grain: the GPU kept the grain exactly, so no two blocks were alike and Snappy couldn't
+  shrink them, while the CPU's Fast encoder drops it. Fast on the GPU now encodes a block that is only noise
+  around one colour (every channel within 1 level of the block's mean, no slope) as that colour. Measured on
+  single 4K frames (CPU / GPU before / GPU now, Snappy MB and dB): cgi_fractal grain 1.65 / 4.78 / 0.84 MB at
+  55.6 / 99 / 55.6 dB; cgi_fractal detail 5.01 / 5.47 / 4.63 MB at 33.4 / 35.8 / 35.8 dB; gradient_color 4.28 /
+  3.96 / 3.16 MB at 60.1 / 64.3 / 59.8 dB; bbb 6.59 / 6.44 MB (GPU before / now); graphics and noise unchanged.
+  Same file every run, and the same bytes from the subgroup shader. Best (pphap -gpu_quality best) is unchanged.
 
 ## 1.7.0 — 2026-12-10 — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
