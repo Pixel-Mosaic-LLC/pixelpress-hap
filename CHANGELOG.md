@@ -1,6 +1,13 @@
 # PixelPress HAP changelog
 
-## 1.7.1 — 2026-12-15 — fixes: GPU Hap R file size, version and wording
+## 1.7.2 — 2026-12-16 — fix
+- **After Effects output-module summary:** "GPU: on, but not used" (Hap R at Normal / High with Use GPU on)
+  is now two short lines; the one long line was cut off in the Mac summary box.
+- Checked on the Mac (kit 48, After Effects 2026 + Media Encoder 2026, 1.7.1): every Hap type, Fast / Normal /
+  High, Use GPU on / off, noise and chunk count give the expected files; Hap R at Normal with Use GPU on is
+  byte-identical to Use GPU off in both apps.
+
+## 1.7.1 — 2026-12-15 — fixes: GPU Hap R file size, version and wording (test builds only; released as 1.7.2)
 - **"Use GPU" says what it does for Hap R.** Hap R uses the GPU only at Quality Fast (Normal and High (slow)
   always encode on the CPU), but the setting just said On. Now: Premiere / Media Encoder and the Mac After
   Effects dialog show "On (Hap R: Fast quality only)" and a fuller tooltip; the Windows After Effects dialog

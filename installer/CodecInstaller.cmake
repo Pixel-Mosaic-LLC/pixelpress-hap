@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.12.0 FATAL_ERROR)
 set(CPACK_PACKAGE_NAME "PixelPressHAP")
 set(CPACK_PACKAGE_VENDOR "Pixel Mosaic")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "PixelPress HAP - Hap / Hap Alpha / Hap Q / Hap R export plugin for Adobe After Effects, Premiere Pro and Media Encoder")
-set(CPACK_PACKAGE_VERSION "1.7.1")
+set(CPACK_PACKAGE_VERSION "1.7.2")
 # 1.7.1: the parts come from the version (they had been left at 1.5.0), and the version must match
 # pphap's and license.txt's heading (which had been left at 1.6.0 in 1.7.0)
 string(REPLACE "." ";" _pp_ver_parts "${CPACK_PACKAGE_VERSION}")
