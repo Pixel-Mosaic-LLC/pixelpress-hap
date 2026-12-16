@@ -59,6 +59,7 @@ BEGIN
     LTEXT           "Anti-banding noise",10,7,84,66,12,SS_CENTERIMAGE,WS_EX_RIGHT
     COMBOBOX        11,79,102,66,14,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT           "Use GPU",12,7,102,66,12,SS_CENTERIMAGE,WS_EX_RIGHT
+    LTEXT           "Hap R uses the GPU only at Quality Fast.",13,79,118,96,20
 END
 
 

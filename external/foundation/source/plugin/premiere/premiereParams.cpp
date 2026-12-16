@@ -125,7 +125,7 @@ static void addGpuParams(PrSDKExportParamSuite* suite, csSDK_uint32 exID, csSDK_
 
 static void describeGpuParams(PrSDKExportParamSuite* suite, csSDK_uint32 exID)
 {
-    describeMenuParam(suite, exID, k_gpuParamName, STR_GPU, STR_GPU_TOOLTIP, { L"Off", L"On" }, false);
+    describeMenuParam(suite, exID, k_gpuParamName, STR_GPU, STR_GPU_TOOLTIP, { L"Off", L"On (Hap R: Fast quality only)" }, false);   // 1.7.1: Hap R ignores it at Normal / High
 }
 
 bool getGpuSetting(PrSDKExportParamSuite* suite, csSDK_uint32 exID)

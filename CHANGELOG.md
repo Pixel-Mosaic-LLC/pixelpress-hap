@@ -1,5 +1,16 @@
 # PixelPress HAP changelog
 
+## 1.7.1 — fixes
+- **"Use GPU" says what it does for Hap R.** Hap R uses the GPU only at Quality Fast (Normal and High (slow)
+  always encode on the CPU), but the setting just said On. Now: Premiere / Media Encoder and the Mac After
+  Effects dialog show "On (Hap R: Fast quality only)" and a fuller tooltip; the Windows After Effects dialog
+  has a note under the setting; the After Effects output-module summary says "GPU: on, but not used" for
+  Hap R at Normal / High.
+- **license.txt's heading said 1.6.0** in 1.7.0. The installer build now stops if license.txt's heading or
+  pphap's version doesn't match the installer version, and the installer's major / minor / patch parts
+  now come from the version (they had been left at 1.5.0).
+- The test player (tools/player) is no longer part of this repository.
+
 ## 1.7.0 — 2026-12-10 — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
   never made GPU encoding faster (Hap R: 535 ms a frame on the CPU, ~19 ms of GPU work), while the trial
