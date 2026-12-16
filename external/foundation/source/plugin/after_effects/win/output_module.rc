@@ -2,6 +2,7 @@
 //
 // this is suppoised to be compiled by cl #include "IO_PiPL_temp.rc"
 #include "resource.h"
+#include "pp_version_rc.h"   // PixelPress 1.7.1: version / company / copyright (written by the top CMakeLists.txt)
 #include <windows.h>
 /////////////////////////////////////////////////////////////////////////////
 // English (U.S.) resources
@@ -44,7 +45,7 @@ END
 
 OUTDIALOG DIALOGEX 0, 0, 181, 180
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION OPTIONS_CAPTION_NAME
+CAPTION "PixelPress HAP Options"   // 1.7.1: was "PPHAP Options"
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     DEFPUSHBUTTON   "OK",IDOK,124,159,50,14
@@ -70,8 +71,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,1
- PRODUCTVERSION 1,0,0,1
+ FILEVERSION PP_VERSION_COMMAS
+ PRODUCTVERSION PP_VERSION_COMMAS
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -87,16 +88,16 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "Comments", "\0"
-            VALUE "CompanyName", "10BitFx\0"  // NOTCHLC SPECIFIC
-            VALUE "FileDescription", AEX_FILE_DESCRIPTION
-            VALUE "FileVersion", "1, 0, 0, 1\0"
+            VALUE "CompanyName", PP_COMPANY_STRING
+            VALUE "FileDescription", "PixelPress HAP for After Effects\0"
+            VALUE "FileVersion", PP_VERSION_STRING
             VALUE "InternalName", AEX_INTERNAL_NAME
-            VALUE "LegalCopyright", "Copyright � 2019\0"
+            VALUE "LegalCopyright", PP_COPYRIGHT_STRING
             VALUE "LegalTrademarks", "\0"
             VALUE "OriginalFilename", AEX_ORIGINAL_FILENAME
             VALUE "PrivateBuild", "\0"
-            VALUE "ProductName", AEX_PRODUCT_NAME
-            VALUE "ProductVersion", "1, 0, 0, 1\0"
+            VALUE "ProductName", PP_PRODUCT_STRING
+            VALUE "ProductVersion", PP_VERSION_STRING
             VALUE "SpecialBuild", "\0"
         END
     END

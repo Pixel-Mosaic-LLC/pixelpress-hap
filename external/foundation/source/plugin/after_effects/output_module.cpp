@@ -1048,7 +1048,7 @@ EntryPointFunc(
                                                     &funcs));
 
     ERR(suites.UtilitySuite3()->AEGP_RegisterWithAEGP(	NULL,
-                                                       "NotchLC",
+                                                       "PixelPress HAP",   // 1.7.1: was "NotchLC" (left from the template)
                                                        &S_mem_id));
 
     API_ERRORHANDLER_END();
