@@ -380,7 +380,7 @@ AEIO_GetOutputInfo(
     }
     if (optionsUP->gpu) {   // 1.7.1: Hap R uses the GPU only at Quality Fast (quality 0)
         if (codecTypeName == "Hap R" && optionsUP->quality != 0)
-            description += "\rGPU: on, but not used (Hap R uses the GPU only at Quality Fast)";
+            description += "\rGPU: on, but not used\r(Hap R: Fast quality only)";   // two short lines: the summary box is narrow
         else
             description += "\rGPU: on";
     }
