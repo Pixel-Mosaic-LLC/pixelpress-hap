@@ -326,7 +326,7 @@ bool ui_OutDialog(Codec4CC& subType, int &quality, int& chunkCount, float& noise
                                      makeTag((int)std::lround(noise))));
         }
         {   // 1.7.0: GPU encoding (off by default)
-            std::vector<std::pair<int, std::string>> gpuItems = { { 0, "Off" }, { 1, "On" } };
+            std::vector<std::pair<int, std::string>> gpuItems = { { 0, "Off" }, { 1, "On (Hap R: Fast quality only)" } };   // 1.7.1
             view.addItem(UIValueItem(static_cast<int>(UIItem::Gpu), "Use GPU", gpuItems, makeTag(gpu)));
         }
 

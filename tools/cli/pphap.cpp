@@ -69,7 +69,7 @@ extern "C" {
 }
 
 #ifndef PPHAP_VERSION
-#define PPHAP_VERSION "1.2.1"
+#define PPHAP_VERSION "dev"   // (the build sets the real one: tools/cli/CMakeLists.txt)
 #endif
 
 namespace {

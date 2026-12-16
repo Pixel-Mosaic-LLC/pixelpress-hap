@@ -1,5 +1,42 @@
 # PixelPress HAP changelog
 
+## 1.7.2 — 2026-12-16 — fix
+- **After Effects output-module summary:** "GPU: on, but not used" (Hap R at Normal / High with Use GPU on)
+  is now two short lines; the one long line was cut off in the Mac summary box.
+- Checked on the Mac (kit 48, After Effects 2026 + Media Encoder 2026, 1.7.1): every Hap type, Fast / Normal /
+  High, Use GPU on / off, noise and chunk count give the expected files; Hap R at Normal with Use GPU on is
+  byte-identical to Use GPU off in both apps.
+
+## 1.7.1 — 2026-12-15 — fixes: GPU Hap R file size, version and wording (test builds only; released as 1.7.2)
+- **"Use GPU" says what it does for Hap R.** Hap R uses the GPU only at Quality Fast (Normal and High (slow)
+  always encode on the CPU), but the setting just said On. Now: Premiere / Media Encoder and the Mac After
+  Effects dialog show "On (Hap R: Fast quality only)" and a fuller tooltip; the Windows After Effects dialog
+  has a note under the setting; the After Effects output-module summary says "GPU: on, but not used" for
+  Hap R at Normal / High.
+- **license.txt's heading said 1.6.0** in 1.7.0. The installer build now stops if license.txt's heading or
+  pphap's version doesn't match the installer version, and the installer's major / minor / patch parts
+  now come from the version (they had been left at 1.5.0).
+- **Versions and names the user sees are right everywhere.** The Windows plugins' file properties said
+  version 1.0.0.1, company "10BitFx" and copyright 2019 (left from the NotchLC template the plugin came
+  from); the Premiere plugin had no version at all; the Mac plugins' Info.plists had empty version fields;
+  the After Effects options dialog on Windows was titled "PPHAP Options"; After Effects' internal plugin
+  name was "NotchLC". All now say PixelPress HAP 1.7.1 / Pixel Mosaic LLC, taken from the one version in
+  installer/CodecInstaller.cmake.
+- The test player (tools/player) is no longer part of this repository.
+- **Hap R on the GPU: much smaller files on grainy flat areas.** In the GPU re-run benchmark the GPU's Hap R
+  files of cgi_fractal were 2.3x the CPU encoder's (302 vs 134 MB/s). Most of that clip is a flat colour with
+  +-1-level render grain: the GPU kept the grain exactly, so no two blocks were alike and Snappy couldn't
+  shrink them, while the CPU's Fast encoder drops it. Fast on the GPU now encodes a block that is only noise
+  around one colour (every channel within 1 level of the block's mean, no slope) as that colour. Measured on
+  single 4K frames (CPU / GPU before / GPU now, Snappy MB and dB): cgi_fractal grain 1.65 / 4.78 / 0.84 MB at
+  55.6 / 99 / 55.6 dB; cgi_fractal detail 5.01 / 5.47 / 4.63 MB at 33.4 / 35.8 / 35.8 dB; gradient_color 4.28 /
+  3.96 / 3.16 MB at 60.1 / 64.3 / 59.8 dB; bbb 6.59 / 6.44 MB (GPU before / now); graphics and noise unchanged.
+  Same file every run, and the same bytes from the subgroup shader. Best (pphap -gpu_quality best) is unchanged.
+  Kit 46 (RTX 4000 Ada, 30-frame 4K clips, 1.7.0 GPU / 1.7.1 GPU / 1.7.1 CPU, MB): cgi_fractal grain 143.5 / 25.2 /
+  49.5; cgi_fractal detail 184.7 / 130.6 / 151.5 (worst frame 24.5 / 24.5 / 22.9 dB); gradient_color 118.5 / 95.8 /
+  128.7 (59.8 vs CPU 60.0 dB); graphics 20.9 / 20.9 / 21.1; bbb 199.2 / 194.3 / 197.7. GPU speed unchanged; two
+  runs identical on every clip.
+
 ## 1.7.0 — 2026-12-10 — decoder: no frame copies, video decoding on the GPU, writer thread, CPU / GPU split, Hap / Hap Alpha on the GPU, timing report
 - **GPU only by default (no CPU-help trial).** Kit 41 (i7-13700K + RTX 3080) and the RTX 3060 laptop: the CPU
   never made GPU encoding faster (Hap R: 535 ms a frame on the CPU, ~19 ms of GPU work), while the trial
