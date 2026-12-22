@@ -110,6 +110,14 @@ if (MINGW)
     target_include_directories(AfterEffectsPlugin PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+# 1.7.1: pp_version_rc.h (Windows file version) and the Mac bundle's version / copyright
+target_include_directories(AfterEffectsPlugin PRIVATE ${CMAKE_BINARY_DIR})
+set_target_properties(AfterEffectsPlugin PROPERTIES
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PIXELPRESS_VERSION}"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PIXELPRESS_VERSION}"
+    MACOSX_BUNDLE_LONG_VERSION_STRING "PixelPress HAP ${PIXELPRESS_VERSION}"
+    MACOSX_BUNDLE_COPYRIGHT "${PIXELPRESS_COPYRIGHT}")
+
 if (APPLE)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/mac/SettingsViewController.xib.in ${CMAKE_BINARY_DIR}/SettingsViewController.xib)
 endif (APPLE)

@@ -8,3 +8,29 @@ BEGIN
 END
 
 	
+// PixelPress 1.7.1: version shown in the .prm file's Properties
+#include <winver.h>
+#include "pp_version_rc.h"
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION PP_VERSION_COMMAS
+ PRODUCTVERSION PP_VERSION_COMMAS
+ FILEOS 0x40004L
+ FILETYPE 0x2L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", PP_COMPANY_STRING
+            VALUE "FileDescription", "PixelPress HAP for Premiere Pro and Media Encoder\0"
+            VALUE "FileVersion", PP_VERSION_STRING
+            VALUE "LegalCopyright", PP_COPYRIGHT_STRING
+            VALUE "ProductName", PP_PRODUCT_STRING
+            VALUE "ProductVersion", PP_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

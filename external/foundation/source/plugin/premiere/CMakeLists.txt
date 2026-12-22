@@ -93,7 +93,13 @@ set_target_properties(PremierePlugin
     PROPERTIES
 	    BUNDLE TRUE
 	    MACOSX_BUNDLE_GUI_IDENTIFIER ${Foundation_IDENTIFIER_PREFIX}.pr
+	    MACOSX_BUNDLE_BUNDLE_NAME "PixelPress HAP"
+	    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PIXELPRESS_VERSION}"   # 1.7.1: the bundle's version / copyright
+	    MACOSX_BUNDLE_BUNDLE_VERSION "${PIXELPRESS_VERSION}"
+	    MACOSX_BUNDLE_LONG_VERSION_STRING "PixelPress HAP ${PIXELPRESS_VERSION}"
+	    MACOSX_BUNDLE_COPYRIGHT "${PIXELPRESS_COPYRIGHT}"
 )
+target_include_directories(PremierePlugin PRIVATE ${CMAKE_BINARY_DIR})   # 1.7.1: pp_version_rc.h
 
 if (APPLE)
     # used so we can look up bundle location from code

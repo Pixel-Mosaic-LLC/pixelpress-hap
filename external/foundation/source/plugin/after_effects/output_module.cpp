@@ -378,8 +378,12 @@ AEIO_GetOutputInfo(
         char nb[48]; snprintf(nb, sizeof nb, "\rAnti-banding noise: %g%%", (double)optionsUP->noise);
         description += nb;
     }
-    if (optionsUP->gpu)
-        description += "\rGPU: on";
+    if (optionsUP->gpu) {   // 1.7.1: Hap R uses the GPU only at Quality Fast (quality 0)
+        if (codecTypeName == "Hap R" && optionsUP->quality != 0)
+            description += "\rGPU: on, but not used\r(Hap R: Fast quality only)";   // two short lines: the summary box is narrow
+        else
+            description += "\rGPU: on";
+    }
 
     suites.ANSICallbacksSuite1()->strcpy(verbiageP->sub_type,
                                           description.c_str());
@@ -1044,7 +1048,7 @@ EntryPointFunc(
                                                     &funcs));
 
     ERR(suites.UtilitySuite3()->AEGP_RegisterWithAEGP(	NULL,
-                                                       "NotchLC",
+                                                       "PixelPress HAP",   // 1.7.1: was "NotchLC" (left from the template)
                                                        &S_mem_id));
 
     API_ERRORHANDLER_END();

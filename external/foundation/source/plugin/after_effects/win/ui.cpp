@@ -27,7 +27,8 @@ enum : int32_t {
     OUT_Noise_Menu = 9,          // PixelPress 1.3.1: 0-5 %
     OUT_Noise_Label = 10,
     OUT_Gpu_Menu = 11,           // PixelPress 1.7.0: Off / On
-    OUT_Gpu_Label = 12
+    OUT_Gpu_Label = 12,
+    OUT_Gpu_Note = 13            // PixelPress 1.7.1: "Hap R uses the GPU only at Quality Fast."
 };
 
 

@@ -30,6 +30,24 @@ set(Foundation_CODEC_NAME PPHAP)
 set(Foundation_FILE_IMPORT_FOUR_CC 0x50504800L)    # hex for PPH\0, unique importer id
 set(Foundation_CODEC_NAME_WITH_HEX_SIZE_PREFIX "\"\\x07PPHAP\\0\\0\"")    # PiPL name: size byte 0x7 + 7 bytes ("PPHAP" padded)
 
+# 1.7.1: one version for everything the user sees - the installer's (installer/CodecInstaller.cmake), also
+# written into the plugins' Windows file properties and Mac bundle Info.plists (they said 1.0.0.1 / nothing)
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/installer/CodecInstaller.cmake _pp_ver_line REGEX "^set\\(CPACK_PACKAGE_VERSION \"")
+string(REGEX REPLACE "^set\\(CPACK_PACKAGE_VERSION \"([0-9.]+)\"\\).*" "\\1" PIXELPRESS_VERSION "${_pp_ver_line}")
+string(REPLACE "." ";" _pp_ver_list "${PIXELPRESS_VERSION}")
+list(GET _pp_ver_list 0 PIXELPRESS_VERSION_MAJOR)
+list(GET _pp_ver_list 1 PIXELPRESS_VERSION_MINOR)
+list(GET _pp_ver_list 2 PIXELPRESS_VERSION_PATCH)
+set(PIXELPRESS_COPYRIGHT "Copyright (C) 2026 Pixel Mosaic LLC")
+file(WRITE ${CMAKE_BINARY_DIR}/pp_version_rc.h
+"#define PP_VERSION_COMMAS ${PIXELPRESS_VERSION_MAJOR},${PIXELPRESS_VERSION_MINOR},${PIXELPRESS_VERSION_PATCH},0
+#define PP_VERSION_STRING \"${PIXELPRESS_VERSION}\\0\"
+#define PP_COMPANY_STRING \"Pixel Mosaic LLC\\0\"
+#define PP_COPYRIGHT_STRING \"${PIXELPRESS_COPYRIGHT}\\0\"
+#define PP_PRODUCT_STRING \"PixelPress HAP\\0\"
+")
+message(STATUS "PixelPress HAP ${PIXELPRESS_VERSION}")
+
 # project-wide build settings
 # ----------------------------
 
